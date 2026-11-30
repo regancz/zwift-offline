@@ -2921,18 +2921,36 @@ def garmin_upload(player_id, activity):
         return
     garth.configure(domain=GARMIN_DOMAIN)
     tokens_dir = '%s/%s/garth' % (STORAGE_DIR, player_id)
-    try:
-        garth.resume(tokens_dir)
-        if garth.client.oauth2_token.expired:
-            garth.client.refresh_oauth2()
-            garth.save(tokens_dir)
-    except Exception as exc:
-        logger.warning("garmin_upload: %s" % repr(exc))
+    credentials_file = '%s/%s/garmin_credentials.bin' % (STORAGE_DIR, player_id)
+    if not os.path.isfile('%s/oauth1_token.json' % tokens_dir):
+        logger.info("Garmin oauth1_token.json missing, skip Garmin activity upload")
         return
-    try:
-        garth.client.post("connectapi", "/upload-service/upload", api=True, files={"file": (activity.fit_filename, BytesIO(activity.fit))})
-    except Exception as exc:
-        logger.warning("Garmin upload failed. No internet? %s" % repr(exc))
+    for attempt in range(3):
+        try:
+            garth.resume(tokens_dir)
+            if garth.client.oauth2_token.expired:
+                garth.client.refresh_oauth2()
+                garth.save(tokens_dir)
+            garth.client.post("connectapi", "/upload-service/upload", api=True, files={"file": (activity.fit_filename, BytesIO(activity.fit))})
+            return
+        except Exception as exc:
+            logger.warning("Garmin upload attempt %d/3 failed: %s" % (attempt + 1, repr(exc)))
+            if attempt < 2:
+                time.sleep(30)
+    # Last resort: a fresh login from stored credentials, in case the saved
+    # tokens themselves are unusable (e.g. refresh request failing is not
+    # fixed by retrying). Covers transient network resets as well.
+    if os.path.isfile(credentials_file):
+        try:
+            username, password = decrypt_credentials(credentials_file)
+            if username:
+                garth.configure(domain=GARMIN_DOMAIN)
+                garth.login(username, password)
+                garth.save(tokens_dir)
+                garth.client.post("connectapi", "/upload-service/upload", api=True, files={"file": (activity.fit_filename, BytesIO(activity.fit))})
+                logger.info("Garmin upload succeeded after re-login")
+        except Exception as exc:
+            logger.warning("Garmin upload after re-login failed: %s" % repr(exc))
 
 def runalyze_upload(player_id, activity):
     runalyze_token = '%s/%s/runalyze_token.txt' % (STORAGE_DIR, player_id)
@@ -4390,8 +4408,11 @@ def add_segment_results(results, rows):
     for row in rows:
         result = results.segment_results.add()
         row_to_protobuf(row, result, ['f14', 'time', 'player_type', 'f22'])
-        if ALL_TIME_LEADERBOARDS and result.world_time <= world_time() - 60 * 60 * 1000:
+        is_real_player = result.player_id in online
+        is_old_result = ALL_TIME_LEADERBOARDS and result.world_time <= world_time() - 60 * 60 * 1000
+        if is_real_player or is_old_result:
             result.player_id += 100000  # avoid taking the jersey
+        if is_old_result:
             result.world_time = world_time()  # otherwise client filters it out
 
 @app.route('/live-segment-results-service/leaders', methods=['GET'])
