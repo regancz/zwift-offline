@@ -2837,7 +2837,9 @@ def free_strava_upload(player_id, activity, photos):
         logger.warning("Failed to read %s. Skipping free Strava upload attempt: %s" % (file, repr(exc)))
         return
     try:
-        free_strava.upload_activity(cookie, activity.fit_filename, activity.fit, activity.name, photos=photos)
+        # f5 holds the description the client composed (route line + notable moments)
+        free_strava.upload_activity(cookie, activity.fit_filename, activity.fit, activity.name,
+                                    photos=photos, description=activity.f5 or None)
     except Exception as exc:
         logger.warning("Free Strava upload failed. No internet? %s" % repr(exc))
 

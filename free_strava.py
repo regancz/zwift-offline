@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import time
@@ -120,7 +121,7 @@ def upload_photo(s, token, athlete_id, photo):
     return uid, kind
 
 
-def update_activity(s, aid, name=None, sport_type=None, photos=()):
+def update_activity(s, aid, name=None, sport_type=None, photos=(), description=None):
     edit = s.get(EDIT_URL % aid)
     if not edit.ok:
         raise RuntimeError("Unable to get activity edit page")
@@ -144,6 +145,28 @@ def update_activity(s, aid, name=None, sport_type=None, photos=()):
             data, "activity[sport_type]", "sport_type", "activity[type]", "type"
         )
         data[key] = sport_type
+    if description:
+        # The edit form no longer carries the current description (it lives in
+        # the ActivityDescriptionEdit react props), so read it from there to
+        # avoid clobbering text another app (e.g. Riduck) already wrote.
+        props = re.search(
+            r"ActivityDescriptionEdit' data-react-props='([^']+)'", edit.text
+        )
+        current = ""
+        if props:
+            try:
+                current = json.loads(unescape(props.group(1))).get(
+                    "activityDescription"
+                ) or ""
+            except ValueError:
+                current = ""
+        if current.strip():
+            if description.strip() in current:
+                description = None  # already there, leave the description alone
+            else:
+                description = description + "\n\n" + current
+    if description:
+        data[key_for(data, "activity[description]", "description")] = description
     count = 0
     for photo in photos:
         uid, kind = upload_photo(s, token, athlete_id, photo)
@@ -151,14 +174,14 @@ def update_activity(s, aid, name=None, sport_type=None, photos=()):
         data["photos[%s][rank]" % uid] = str(count)
         data["photos[%s][media_type]" % uid] = kind
         count += 1
-    if not name and not sport_type and not count:
+    if not name and not sport_type and not description and not count:
         return
     r = s.post(ACTIVITY_URL % aid, data=data)
     if not r.ok:
         raise RuntimeError("Failed to save activity: %s" % r.text[:200])
 
 
-def upload_activity(cookie, filename, fit, name, photos=()):
+def upload_activity(cookie, filename, fit, name, photos=(), description=None):
     s = new_session(cookie)
 
     response = s.get(SELECT_URL)
@@ -192,4 +215,4 @@ def upload_activity(cookie, filename, fit, name, photos=()):
         aid = (item.get("activity") or item).get("id")
         if not aid:
             raise RuntimeError("No activity id in upload response")
-        update_activity(s, aid, name, SPORT_TYPE, photos)
+        update_activity(s, aid, name, SPORT_TYPE, photos, description)
