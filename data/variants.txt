@@ -1127,7 +1127,12 @@
       "value": true
     },
     {
-      "name": "game_1_63_autobraking"
+      "name": "game_1_63_autobraking",
+      "value": true
+    },
+    {
+      "name": "game_mochi_manifest",
+      "value": true
     },
     {
       "name": "game_1_64_home_screen_update",
