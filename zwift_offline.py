@@ -66,6 +66,7 @@ import intervals_workouts
 import trainingpeaks_workouts
 import workout_state
 import workouts_manifest
+from economy_config import refresh_economy_config_file
 
 logging.basicConfig(level=os.environ.get("LOGLEVEL", "INFO"))
 logger = logging.getLogger('zoffline')
@@ -1691,8 +1692,9 @@ def api_users_login():
     response.expiration = 70
     profile_dir = os.path.join(STORAGE_DIR, str(current_user.player_id))
     config_file = os.path.join(profile_dir, 'economy_config.txt')
+    default_config_file = os.path.join(SCRIPT_DIR, "data", "economy_config.txt")
     if not os.path.isfile(config_file):
-        with open(os.path.join(SCRIPT_DIR, 'data', 'economy_config.txt')) as f:
+        with open(default_config_file) as f:
             economy_config = json.load(f)
         profile_file = os.path.join(profile_dir, 'profile.bin')
         if os.path.isfile(profile_file):
@@ -1717,6 +1719,8 @@ def api_users_login():
                         level['xp'] = max(level['xp'] - offset, 0)
         with open(config_file, 'w') as f:
             json.dump(economy_config, f, indent=2)
+    else:
+        refresh_economy_config_file(default_config_file, config_file)
     with open(config_file) as f:
         Parse(f.read(), response.economy_config)
     return response.SerializeToString(), 200
