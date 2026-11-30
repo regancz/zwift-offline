@@ -66,6 +66,7 @@ import intervals_workouts
 import trainingpeaks_workouts
 import workout_state
 import workouts_manifest
+from economy_config import refresh_economy_config_file
 
 logging.basicConfig(level=os.environ.get("LOGLEVEL", "INFO"))
 logger = logging.getLogger('zoffline')
@@ -1691,8 +1692,9 @@ def api_users_login():
     response.expiration = 70
     profile_dir = os.path.join(STORAGE_DIR, str(current_user.player_id))
     config_file = os.path.join(profile_dir, 'economy_config.txt')
+    default_config_file = os.path.join(SCRIPT_DIR, "data", "economy_config.txt")
     if not os.path.isfile(config_file):
-        with open(os.path.join(SCRIPT_DIR, 'data', 'economy_config.txt')) as f:
+        with open(default_config_file) as f:
             economy_config = json.load(f)
         profile_file = os.path.join(profile_dir, 'profile.bin')
         if os.path.isfile(profile_file):
@@ -1717,6 +1719,8 @@ def api_users_login():
                         level['xp'] = max(level['xp'] - offset, 0)
         with open(config_file, 'w') as f:
             json.dump(economy_config, f, indent=2)
+    else:
+        refresh_economy_config_file(default_config_file, config_file)
     with open(config_file) as f:
         Parse(f.read(), response.economy_config)
     return response.SerializeToString(), 200
@@ -2594,7 +2598,9 @@ def strava_upload(player_id, activity):
         return
     try:
         # See if there's internet to upload to Strava
-        strava.upload_activity(BytesIO(activity.fit), data_type='fit', name=activity.name)
+        # f5 holds the description the client composed (route line + notable moments)
+        strava.upload_activity(BytesIO(activity.fit), data_type='fit', name=activity.name,
+                               description=activity.f5 or None)
         # XXX: assume the upload succeeds on strava's end. not checking on it.
     except Exception as exc:
         logger.warning("Strava upload failed. No internet? %s" % repr(exc))
@@ -4159,14 +4165,36 @@ def api_achievement_category(category_id):
 @jwt_to_session_cookie
 @login_required
 def api_power_curve_best(option):
+    # The client's CriticalPowerCurve::UpdateServerBestPowerCurve parses this
+    # as a PowerCurveAggregationMsg protobuf; official paths are
+    # /api/power-curve/best/last?days=N (90/365-day windows) and
+    # /api/power-curve/best/all-time.
+    filters = [PowerCurve.player_id == current_user.player_id]
+    if option == 'last':
+        days = request.args.get('days')
+        if not days:
+            return '', 400
+        filters.append(PowerCurve.timestamp > int(time.time()) - int(days) * 86400)
+    elif option not in ('all-time', 'all'):
+        return '', 404
     power_curves = profile_pb2.PowerCurveAggregationMsg()
-    for t in ['5', '60', '300', '1200']:
-        filters = [PowerCurve.player_id == current_user.player_id, PowerCurve.time == t]
-        if option == 'last': #default is "all-time"
-            filters.append(PowerCurve.timestamp > int(time.time()) - int(request.args.get('days')) * 86400)
-        row = PowerCurve.query.filter(*filters).order_by(PowerCurve.power.desc()).first()
-        if row:
-            power_curves.watts[t].power = row.power
+    bests = {}
+    for row in PowerCurve.query.filter(*filters).all():
+        if row.time not in bests or row.power > bests[row.time].power:
+            bests[row.time] = row
+    if bests:
+        try:
+            weight_kg = get_partial_profile(current_user.player_id).weight_in_grams / 1000.0
+        except Exception:
+            weight_kg = 0.0
+        for t, row in bests.items():
+            point = power_curves.watts[t]
+            point.power = float(row.power)
+            point.timestamp = row.timestamp
+            if weight_kg > 0:
+                wkg = power_curves.watts_per_kg[t]
+                wkg.power = round(row.power / weight_kg, 2)
+                wkg.timestamp = row.timestamp
     return power_curves.SerializeToString(), 200
 
 
