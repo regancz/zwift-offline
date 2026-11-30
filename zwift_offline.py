@@ -4159,14 +4159,36 @@ def api_achievement_category(category_id):
 @jwt_to_session_cookie
 @login_required
 def api_power_curve_best(option):
+    # The client's CriticalPowerCurve::UpdateServerBestPowerCurve parses this
+    # as a PowerCurveAggregationMsg protobuf; official paths are
+    # /api/power-curve/best/last?days=N (90/365-day windows) and
+    # /api/power-curve/best/all-time.
+    filters = [PowerCurve.player_id == current_user.player_id]
+    if option == 'last':
+        days = request.args.get('days')
+        if not days:
+            return '', 400
+        filters.append(PowerCurve.timestamp > int(time.time()) - int(days) * 86400)
+    elif option not in ('all-time', 'all'):
+        return '', 404
     power_curves = profile_pb2.PowerCurveAggregationMsg()
-    for t in ['5', '60', '300', '1200']:
-        filters = [PowerCurve.player_id == current_user.player_id, PowerCurve.time == t]
-        if option == 'last': #default is "all-time"
-            filters.append(PowerCurve.timestamp > int(time.time()) - int(request.args.get('days')) * 86400)
-        row = PowerCurve.query.filter(*filters).order_by(PowerCurve.power.desc()).first()
-        if row:
-            power_curves.watts[t].power = row.power
+    bests = {}
+    for row in PowerCurve.query.filter(*filters).all():
+        if row.time not in bests or row.power > bests[row.time].power:
+            bests[row.time] = row
+    if bests:
+        try:
+            weight_kg = get_partial_profile(current_user.player_id).weight_in_grams / 1000.0
+        except Exception:
+            weight_kg = 0.0
+        for t, row in bests.items():
+            point = power_curves.watts[t]
+            point.power = float(row.power)
+            point.timestamp = row.timestamp
+            if weight_kg > 0:
+                wkg = power_curves.watts_per_kg[t]
+                wkg.power = round(row.power / weight_kg, 2)
+                wkg.timestamp = row.timestamp
     return power_curves.SerializeToString(), 200
 
 
