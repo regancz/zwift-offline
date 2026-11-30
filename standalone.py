@@ -17,6 +17,8 @@ from datetime import datetime, timedelta
 from Crypto.Cipher import AES
 
 import zwift_offline as zo
+import peloton
+import solo_blob
 import udp_node_msgs_pb2
 import tcp_node_msgs_pb2
 import profile_pb2
@@ -63,17 +65,50 @@ PACE_PARTNERS_DIR = "%s/robopacers" % STORAGE_DIR
 FAKE_DNS_FILE = "%s/fake-dns.txt" % STORAGE_DIR
 ENABLE_BOTS_FILE = "%s/enable_bots.txt" % STORAGE_DIR
 DISCORD_CONFIG_FILE = "%s/discord.cfg" % STORAGE_DIR
+MATRIX_CONFIG_FILE = "%s/matrix.txt" % STORAGE_DIR
+
+class ChatBridges():
+    def __init__(self, bridges):
+        self.bridges = bridges
+
+    def send_message(self, message, sender_id=None):
+        for bridge in self.bridges:
+            try:
+                bridge.send_message(message, sender_id)
+            except Exception as exc:
+                print('Chat bridge exception: %s' % repr(exc))
+
+    def announce_message(self, message, sender_id=None):
+        for bridge in self.bridges:
+            if getattr(bridge, 'announce', False):
+                try:
+                    bridge.send_message(message, sender_id)
+                except Exception as exc:
+                    print('Chat bridge exception: %s' % repr(exc))
+            else:
+                print('Chat bridge %r skipped announce (announce disabled)' % getattr(bridge, 'name', bridge))
+
+    def change_presence(self, n):
+        for bridge in self.bridges:
+            try:
+                bridge.change_presence(n)
+            except Exception as exc:
+                print('Chat bridge exception: %s' % repr(exc))
+
+chat_bridges = []
 if os.path.isfile(DISCORD_CONFIG_FILE):
-    from discord_bot import DiscordThread
-    discord = DiscordThread(DISCORD_CONFIG_FILE)
-else:
-    class DummyDiscord():
-        def send_message(self, msg, sender_id=None):
-            pass
-        def change_presence(self, n):
-            pass
-        announce = False
-    discord = DummyDiscord()
+    try:
+        from discord_bot import DiscordThread
+        chat_bridges.append(DiscordThread(DISCORD_CONFIG_FILE))
+    except Exception as exc:
+        print('Discord bridge disabled: %s' % repr(exc))
+if os.path.isfile(MATRIX_CONFIG_FILE):
+    try:
+        from matrix_bot import MatrixThread
+        chat_bridges.append(MatrixThread(MATRIX_CONFIG_FILE))
+    except Exception as exc:
+        print('Matrix bridge disabled: %s' % repr(exc))
+chat_bridges = ChatBridges(chat_bridges)
 
 bot_update_freq = 3
 pacer_update_freq = 1
@@ -85,6 +120,8 @@ global_ghosts = {}
 online = {}
 global_pace_partners = {}
 global_bots = {}
+peloton_manager = None
+solo_blob_manager = None
 global_news = {} #player id to dictionary of peer_player_id->worldTime
 global_relay = {}
 global_clients = {}
@@ -360,7 +397,7 @@ class TCPHandler(socketserver.BaseRequestHandler):
                     message.player_id = player_id
                     message.world_time = zo.world_time()
                     for player_update_proto in list(zo.player_update_queue[player_id]):
-                        if len(message.SerializeToString()) + len(player_update_proto) > 1400:
+                        if message.ByteSize() + len(player_update_proto) > 1400:
                             new_msg = udp_node_msgs_pb2.ServerToClient()
                             new_msg.CopyFrom(message)
                             messages.append(new_msg)
@@ -408,7 +445,7 @@ def get_route_name(state):
     routes = get_routes()
     if state.route in routes:
         return routes[state.route]['name']
-    return zo.courses_lookup[zo.get_course(state)]
+    return zo.courses_lookup.get(zo.get_course(state), 'Zwift')
 
 def load_ghosts_folder(folder, ghosts):
     if os.path.isdir(folder):
@@ -460,9 +497,11 @@ def load_pace_partners():
                 with open(profile, 'rb') as fd:
                     p = profile_pb2.PlayerProfile()
                     p.ParseFromString(fd.read())
+                    p.ftp = 400
                     global_pace_partners[p.id] = BotVariables()
                     pp = global_pace_partners[p.id]
                     pp.profile = p
+                    pp.folder = d
                 with open(route, 'rb') as fd:
                     pp.route = udp_node_msgs_pb2.Ghost()
                     pp.route.ParseFromString(fd.read())
@@ -476,6 +515,8 @@ def play_pace_partners():
             if pp.position < len(pp.route.states) - 1: pp.position += 1
             else: pp.position = 0
             pp.route.states[pp.position].id = pp_id
+        if peloton_manager:
+            peloton_manager.tick(pacer_update_freq)
         pause = pacer_update_freq - (time.perf_counter() - start)
         if pause > 0: time.sleep(pause)
 
@@ -503,6 +544,12 @@ def load_bots():
     i = 1
     loop_riders = []
     for name in os.listdir(STORAGE_DIR):
+        profile = profile_pb2.PlayerProfile()
+        try:
+            with open('%s/%s/profile.bin' % (STORAGE_DIR, name), 'rb') as f:
+                profile.ParseFromString(f.read())
+        except:
+            pass
         path = '%s/%s/ghosts' % (STORAGE_DIR, name)
         if os.path.isdir(path):
             for (root, dirs, files) in os.walk(path):
@@ -513,6 +560,8 @@ def load_bots():
                             p = profile_pb2.PlayerProfile()
                             zo.random_equipment(p)
                             p.id = i + 1000000 + n * 10000
+                            p.ftp = profile.ftp or 300
+                            p.weight_in_grams = profile.weight_in_grams or 80000
                             global_bots[p.id] = BotVariables()
                             bot = global_bots[p.id]
                             if n == 0:
@@ -559,9 +608,8 @@ def remove_inactive():
             if zo.world_time() > online[p_id].worldTime + 30000:
                 zo.save_bookmark(online[p_id], 'Last ' + ('run' if online[p_id].sport == profile_pb2.Sport.RUNNING else 'ride'))
                 online.pop(p_id)
-                discord.change_presence(len(online))
-                if discord.announce:
-                    discord.send_message("Leaving", p_id)
+                chat_bridges.change_presence(len(online))
+                chat_bridges.announce_message("Leaving", p_id)
                 zo.logout_player(p_id)
         time.sleep(5)
 
@@ -648,9 +696,12 @@ class UDPHandler(socketserver.BaseRequestHandler):
                 online[player_id] = state
             elif zo.world_time() < state.worldTime + 10000:
                 online[player_id] = state
-                discord.change_presence(len(online))
-                if discord.announce:
-                    discord.send_message("%s in %s" % (('Running' if state.sport == profile_pb2.Sport.RUNNING else 'Riding'), get_route_name(state)), player_id)
+                chat_bridges.change_presence(len(online))
+                chat_bridges.announce_message("%s in %s" % (('Running' if state.sport == profile_pb2.Sport.RUNNING else 'Riding'), get_route_name(state)), player_id)
+
+        #Solo blob: feed the anchor's live state to the group riding around him
+        if solo_blob_manager and state.roadTime:
+            solo_blob_manager.on_state(player_id, state)
 
         #Add handling of ghosts for player if it's missing
         if not player_id in global_ghosts.keys():
@@ -685,6 +736,8 @@ class UDPHandler(socketserver.BaseRequestHandler):
         elif state.watchingRiderId in global_pace_partners.keys():
             pp = global_pace_partners[state.watchingRiderId]
             watching_state = pp.route.states[pp.position]
+        elif state.watchingRiderId in zo.global_peloton_bots.keys():
+            watching_state = zo.global_peloton_bots[state.watchingRiderId].route.states[0]
         elif state.watchingRiderId in global_bots.keys():
             bot = global_bots[state.watchingRiderId]
             watching_state = bot.route.states[bot.position]
@@ -708,6 +761,11 @@ class UDPHandler(socketserver.BaseRequestHandler):
             for p_id in global_pace_partners.keys():
                 pp = global_pace_partners[p_id]
                 is_nearby, distance = nearby_distance(watching_state, pp.route.states[pp.position])
+                if is_nearby:
+                    nearby[p_id] = distance
+            peloton_bots = zo.global_peloton_bots
+            for p_id in peloton_bots.keys():
+                is_nearby, distance = nearby_distance(watching_state, peloton_bots[p_id].route.states[0])
                 if is_nearby:
                     nearby[p_id] = distance
         if t >= last_bot_updates[player_id] + bot_update_freq:
@@ -749,6 +807,8 @@ class UDPHandler(socketserver.BaseRequestHandler):
             elif p_id in global_pace_partners.keys():
                 pp = global_pace_partners[p_id]
                 player = pp.route.states[pp.position]
+            elif p_id in zo.global_peloton_bots.keys():
+                player = zo.global_peloton_bots[p_id].route.states[0]
             elif p_id in global_bots.keys():
                 bot = global_bots[p_id]
                 player = bot.route.states[bot.position]
@@ -762,7 +822,7 @@ class UDPHandler(socketserver.BaseRequestHandler):
                 if not p_id in online.keys():
                     player.worldTime = message.world_time - simulated_latency
                     player.groupId = 0 # fix bots in event only routes
-                if len(message.SerializeToString()) + len(player.SerializeToString()) > 1400:
+                if message.ByteSize() + player.ByteSize() > 1400:
                     new_msg = udp_node_msgs_pb2.ServerToClient()
                     new_msg.CopyFrom(message)
                     messages.append(new_msg)
@@ -778,10 +838,43 @@ class UDPHandler(socketserver.BaseRequestHandler):
             relay.udp_t_sn += 1
             socket.sendto(r, client_address)
 
+def publish_peloton_bots(followers):
+    # keep the solo blob riders published in the same registry
+    blob_ids = range(solo_blob.RIDER_ID_BASE, solo_blob.RIDER_ID_BASE + solo_blob.MAX_BLOBS * solo_blob.RIDERS_PER_BLOB)
+    merged = dict(followers)
+    merged.update({k: v for k, v in zo.global_peloton_bots.items() if k in blob_ids})
+    zo.global_peloton_bots = merged
+
+def forget_peloton_profiles(player_ids):
+    for player_id in player_ids:
+        zo.player_partial_profiles.pop(player_id, None)
+
 if os.path.isdir(PACE_PARTNERS_DIR):
     load_pace_partners()
+    peloton_manager = peloton.PelotonManager(STORAGE_DIR, global_pace_partners, get_names, zo.GD, zo.world_time,
+        publish_peloton_bots, forget_peloton_profiles, zo.logger)
+    peloton_manager.load()
+    zo.peloton_manager = peloton_manager
     pp = threading.Thread(target=play_pace_partners)
     pp.start()
+
+def play_solo_blob():
+    while True:
+        start = time.perf_counter()
+        try:
+            solo_blob_manager.tick(solo_blob.TICK_SECONDS)
+        except Exception as exc:
+            print('solo_blob tick: %s' % repr(exc))
+        pause = solo_blob.TICK_SECONDS - (time.perf_counter() - start)
+        if pause > 0: time.sleep(pause)
+
+solo_blob_manager = solo_blob.SoloBlobManager(STORAGE_DIR, get_names, zo.GD, zo.world_time,
+    lambda: zo.global_peloton_bots, lambda d: setattr(zo, 'global_peloton_bots', d), zo.logger, send_update=zo.enqueue_player_update)
+solo_blob_manager.load()
+zo.solo_blob_manager = solo_blob_manager
+solo_blob_thread = threading.Thread(target=play_solo_blob)
+solo_blob_thread.daemon = True
+solo_blob_thread.start()
 
 if os.path.isfile(ENABLE_BOTS_FILE):
     load_bots()
@@ -826,4 +919,4 @@ if os.path.exists(FAKE_DNS_FILE):
     dns = threading.Thread(target=fake_dns, args=(zo.server_ip,))
     dns.start()
 
-zo.run_standalone(online, global_relay, global_pace_partners, global_bots, global_ghosts, regroup_ghosts, discord)
+zo.run_standalone(online, global_relay, global_pace_partners, global_bots, global_ghosts, regroup_ghosts, chat_bridges)

@@ -6,9 +6,6 @@ zoffline also offers riding against ghosts (your previous rides). Enable this fe
 
 Additionally, zoffline's launcher allows selecting a specific map to ride on without mucking about with config files.
 
-# Deprecated
-This project is now deprecated and is without a maintainer. @fatsbrown has forked it and is currently keeping it up to date. Use his releases: https://github.com/fatsbrown/zwift-offline
-
 ## Install
 
 Setting up zoffline requires two primary steps. First, zoffline must be installed and run on a system before running Zwift (either on the system running Zwift or on another locally networked system).  Second, Zwift must be configured to use zoffline instead of the official Zwift server.
@@ -19,7 +16,7 @@ There are four ways with which to install and run zoffline depending on your pla
 <details><summary>Simplest (Windows only)</summary>
 To install zoffline on Windows:
 
-* Download the latest zoffline release from https://github.com/zoffline/zwift-offline/releases/latest
+* Download the latest zoffline release from https://github.com/fatsbrown/zwift-offline/releases/latest
 * If you are not running zoffline on the same PC that Zwift is running: create a ``server-ip.txt`` file in the ``storage`` directory containing the IP address of the PC running zoffline.
 * Run the downloaded zoffline.exe
   * Once run, zoffline will create a ``storage`` directory in the same folder it's in to store your Zwift progress.
@@ -56,7 +53,7 @@ zoffline can be installed on the same machine as Zwift or another local machine.
  
 * Install Docker
 * Create the docker container with:<br>
-  ``docker create --name zwift-offline -p 443:443 -p 80:80 -p 3024:3024/udp -p 3025:3025 -p 53:53/udp -v </path/to/host/storage>:/usr/src/app/zwift-offline/storage -e TZ=<timezone> zoffline/zoffline``
+  ``docker create --name zwift-offline -p 443:443 -p 80:80 -p 3024:3024/udp -p 3025:3025 -p 53:53/udp -v </path/to/host/storage>:/usr/src/app/zwift-offline/storage -e TZ=<timezone> ghcr.io/fatsbrown/zoffline``
   * You can optionally exclude ``-v </path/to/host/storage>:/usr/src/app/zwift-offline/storage`` if you don't care if your Zwift progress state is retained across zoffline updates (unlikely).
   * The path you pass to ``-v`` will likely need to be world readable and writable.
   * A list of valid ``<timezone>`` values (e.g. America/New_York) can be found [here](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones).
@@ -74,7 +71,7 @@ zoffline can be installed on the same machine as Zwift or another local machine.
   ``` yaml
   services:
       zoffline:
-          image: zoffline/zoffline:latest
+          image: ghcr.io/fatsbrown/zoffline:latest
           container_name: zoffline
           environment:
               - TZ=Europe/London
@@ -140,7 +137,7 @@ to generate your own certificates and do the same.
 <details><summary>Android (non-rooted device)</summary>
 
 * Install required apps:
-  * Download and install ``ZofflineObb.apk`` from [here](https://github.com/Argon2000/ZofflineObbAndroid/releases/latest)
+  * Download and install ``ZofflineObb.apk`` from [here](https://github.com/fatsbrown/ZofflineObbAndroid/releases/latest)
   * Download and install ``app-Github-release.apk`` from [here](https://github.com/x-falcon/Virtual-Hosts/releases/latest)
   * Create a `hosts.txt` file to use with the app (you could use a text editor app or create it online with an online tool such as [this](https://passwordsgenerator.net/text-editor/)). The file must look like this (replace ``<zoffline ip>`` with the IP address of the machine running zoffline):
     ```
@@ -155,8 +152,8 @@ to generate your own certificates and do the same.
 * Patch after every installation or update:
   * Install/update Zwift from Google play, but do not start it yet.
     * If you have already started it go to `Android Settings > Applications > Zwift` and clear data or uninstall and reinstall the app.
-  * __NOTE:__ ZofflineObb doesn't work on Android 15 and later versions. As a workaround, you can patch the OBB file on Windows. See [#505](https://github.com/zoffline/zwift-offline/issues/505) for details.
-  * Open the `ZofflineObb` app and run it (allow access to storage)
+  * Open the "ZofflineObb" app and run it (allow access to all files and install from unknown sources)
+    * If the app doesn't work on your device, you can patch the OBB file on Windows. See [#505](https://github.com/zoffline/zwift-offline/issues/505) for details.
   * Wait for process to finish (5-10min)
   * Run Zwift, hopefully it verifies download and runs
 * Play Zwift:
@@ -226,14 +223,18 @@ To obtain your current profile:
 
 <details><summary>Strava</summary>
 
-* __NOTE:__ as of June 2026, Strava requires an active paid subscription to access its public API.
-* Get CLIENT_ID and CLIENT_SECRET from https://www.strava.com/settings/api
-* __NOTE:__ instead of performing the steps below you can instead set the authorization callback domain of your API application to ``launcher.zwift.com`` and use the "Settings - Strava" button in the launcher window (Windows and macOS only).
-* Run ``scripts/strava_auth.py --client-id CLIENT_ID --client-secret CLIENT_SECRET``
-  * Or, if using the Windows zoffline.exe version without Python installed you can run ``strava_auth.exe`` obtained from https://github.com/oldnapalm/zoffline-helper/releases/latest in place of ``scripts/strava_auth.py``
-* Open http://localhost:8000/ and authorize.
-* Move the resulting ``strava_token.txt`` (saved in whatever directory you ran ``strava_auth.py`` in) into the ``storage/1`` directory.
-* Automatic screenshots upload is not possible, see [#28](https://github.com/zoffline/zwift-offline/issues/28) for details.
+* Two upload methods are available and can be selected on the "Settings - Strava" page of the launcher (if using Android, access ``https://<zoffline_ip>/strava/zoffline/``):
+  * __API application (requires an active paid subscription):__
+    * Get CLIENT_ID and CLIENT_SECRET from https://www.strava.com/settings/api
+    * __NOTE:__ instead of performing the steps below you can instead set the authorization callback domain of your API application to ``launcher.zwift.com`` and use the "Settings - Strava" page of the launcher (Windows and macOS only).
+    * Run ``scripts/strava_auth.py --client-id CLIENT_ID --client-secret CLIENT_SECRET``
+      * Or, if using the Windows zoffline.exe version without Python installed you can run ``strava_auth.exe`` obtained from https://github.com/oldnapalm/zoffline-helper/releases/latest in place of ``scripts/strava_auth.py``
+    * Open http://localhost:8000/ and authorize.
+    * Move the resulting ``strava_token.txt`` (saved in whatever directory you ran ``strava_auth.py`` in) into the ``storage/1`` directory.
+  * __Browser session cookie (free):__
+    * Log in to https://www.strava.com in a browser, open the developer tools (F12), navigate to "Application - Storage - Cookies" and copy the ``_strava4_session`` cookie value.
+    * Paste and save the value on the "Settings - Strava" page of the launcher.
+* Automatic screenshots uploading works with the session cookie method, but not with the API. See [#28](https://github.com/zoffline/zwift-offline/issues/28) for details.
 
 </details>
 
@@ -256,26 +257,7 @@ To obtain your current profile:
 
 <details><summary>Android (non-rooted device)</summary>
 
-* Install apk-mitm (https://github.com/shroudedcode/apk-mitm)
-* Open ``apk-mitm/dist/tools/apktool.js`` (run ``npm root -g`` to find its location) and edit it like this:
-  ``` js
-      decode(inputPath, outputPath) {
-          return this.run([
-              'decode',
-              '-resm', // add this
-              'dummy', // add this
-              inputPath,
-              '--output',
-              outputPath,
-              '--frame-path',
-              this.options.frameworkPath,
-          ], 'decoding');
-      }
-  ```
-* Copy the file [ssl/cert-zwift-com.pem](https://github.com/zoffline/zwift-offline/raw/master/ssl/cert-zwift-com.pem) in this repo and the Zwift Companion apk (e.g. ``zca.apk``) to a known location
-* Open Command Prompt, cd to that location and run
-  * ``apk-mitm --certificate cert-zwift-com.pem zca.apk``
-* Copy ``zca-patched.apk`` to your phone and install it
+* Download and install the patched apk from [here](https://github.com/fatsbrown/zoffline-companion/releases/latest) (or [patch it yourself](https://github.com/fatsbrown/zoffline-companion#patch-it-yourself))
 * Download and install ``app-Github-release.apk`` from [here](https://github.com/x-falcon/Virtual-Hosts/releases/latest)
 * Create a ``hosts.txt`` file to use with the app (you could use a text editor app or create it online with an online tool such as [this](https://passwordsgenerator.net/text-editor/)). The file must look like this (replace ``<zoffline ip>`` with the IP address of the machine running zoffline):
   ```
@@ -340,6 +322,60 @@ To enable support for IPv6 set the environment variable ``ZOFFLINE_SERVER_HOST``
 * If you want to create a dynamic RoboPacer (increase power on climbs and decrease on descents) you can use [standalone_power.py](https://github.com/oldnapalm/zwift-offline/blob/master/standalone_power.py) (requires 2 ANT sticks, [python-ant](https://github.com/mch/python-ant) and [PowerMeterTx.py](https://github.com/oldnapalm/zwift-offline/blob/master/PowerMeterTx.py)).
 </details>
 
+<details><summary>Pelotons (RoboPacer + follower bots)</summary>
+
+* A peloton is one RoboPacer followed by a custom group of bots riding in formation around and behind it, so joining the pacer feels like riding in a real group.
+* Followers move up and back inside the group, drift laterally, stretch out on climbs (weaker riders lose some meters and come back on the flat), coast on descents and show realistic power (drafting), cadence and heart rate.
+* Quick way: ride next to a RoboPacer and type ``.peloton 20`` in chat (``.peloton`` shows the current size, ``.peloton off`` removes it). This writes ``storage/peloton.txt``.
+* Or create ``storage/peloton.txt`` manually. ``pacer`` is the RoboPacer folder name (inside ``storage/robopacers``) or its player ID. Every other field is optional:
+
+```json
+{
+  "pelotons": [
+    {
+      "pacer": "B - 3.3 WKG - Watopia - Volcano Climb",
+      "bots": 25,
+      "columns": 0,
+      "row_gap": 2.2,
+      "lateral_spacing": 65000,
+      "beside_pacer": 2,
+      "dynamics": 1.0,
+      "shuffle_interval": 30,
+      "draft": 0.7,
+      "climb_stretch": 1.0,
+      "max_drop": 40,
+      "riders": [
+        {"first_name": "Tadej", "last_name": "Pogacar", "country_code": 705, "is_male": true, "position": "front", "strength": 1.3},
+        {"first_name": "Ana", "last_name": "Lopez", "is_male": false, "weight": 55, "position": "back", "strength": 0.85}
+      ]
+    }
+  ]
+}
+```
+
+* ``bots``: total followers (max 200). Riders not listed in ``riders`` get random names (from ``bot.txt`` if it exists) and random equipment.
+* ``columns``: max width of the group (0 = automatic). ``row_gap``: meters between rows. ``lateral_spacing``: lateral distance between riders in ``roadPosition`` units (100000 = 1 meter, default 0.65 m). ``beside_pacer``: riders alongside the pacer.
+* ``dynamics``: 0 = rigid formation, 1 = normal, 2 = very lively. ``shuffle_interval``: average seconds between position changes. ``draft``: fraction of power used by a rider on a wheel. ``climb_stretch`` and ``max_drop``: how much the group stretches on climbs.
+* Each rider in ``riders`` accepts the same fields as ``bot.txt`` plus ``position`` (``front``, ``middle``, ``back`` or ``any``), ``strength`` (0.5 - 1.5), ``weight`` (kg), ``height`` (cm), ``cadence`` (rpm) and ``max_heart_rate``.
+* The file is reloaded automatically when it changes (also with "Reload bots" in the launcher page). Set ``"enabled": false`` to disable a peloton without deleting it.
+</details>
+
+<details><summary>Solo blob</summary>
+
+* Solo peloton "blob" is a group of bots that swarm around the player, in real time - no RoboPacer needed.
+* The bots ride the actual trail you just rode (real corners, hills and speed), sit wheel to wheel behind you to use the draft, mix and rotate: somebody comes up to your handlebars, pulls for a while, then drifts back through the group and somebody else takes over.
+* Chat commands:
+  * ``.blob <n>`` - start/keep a blob of n riders around you
+  * ``.blob`` - show status
+  * ``.blob new`` - same number of riders, new faces
+  * ``.blob off`` - stop
+* Gestures (F-keys) that move the group:
+  * Elbow (F1) - come and pass me
+  * Hammertime (F4) - full gas, segment on
+  * I'm toast (F7) - easing off
+  * Bell (F8) - I want a turn in front
+</details>
+
 <details><summary>Bookmarks</summary>
 
 * When you finish an activity, your last position will be saved as a bookmark.
@@ -358,6 +394,7 @@ To enable support for IPv6 set the environment variable ``ZOFFLINE_SERVER_HOST``
 
 * To unlock entitlements (special equipment), create a file ``unlock_entitlements.txt`` in the ``storage`` directory.
 * To unlock all equipment, create a file ``unlock_all_equipment.txt`` instead.
+* To unlock bike upgrades, create a file ``unlock_bike_upgrades.txt``.
 </details>
 
 <details><summary>CDN proxy</summary>
@@ -383,6 +420,37 @@ To enable support for IPv6 set the environment variable ``ZOFFLINE_SERVER_HOST``
   ```
 </details>
 
+<details><summary>Matrix bridge</summary>
+
+* The Matrix bridge is only available if zoffline is running from source.
+* Install matrix-nio: ``pip3 install matrix-nio``
+* Create a ``matrix.txt`` file in the ``storage`` directory containing four lines:
+  ```
+  https://matrix.example.org
+  @zoffline:matrix.example.org
+  password
+  !roomid:matrix.example.org
+  ```
+  The values are the homeserver URL (or hostname), bot user, password and room ID
+  (or room alias).
+* The bot user must already be in the room, or be invited so it can join automatically.
+* Optional lines can be added after the first four:
+  ```
+  announce_players = false
+  help_message = Commands: !online, !ping, !help
+  ```
+* Matrix commands are ``!online``, ``!ping`` and ``!help``. Other room messages are
+  relayed to in-game chat, and in-game chat is relayed to the room.
+* The Matrix bridge requires Python 3.10 or newer.
+* Encrypted rooms are supported by ``matrix-nio[e2e]``.
+  Other Matrix clients must share the room keys with the bot device. The bridge does not
+  support cross-signing or key backup, so clients that require cross-signed devices may
+  need to be configured to allow sharing keys with the bot.
+* The session and encryption state are stored in ``storage/matrix-session.json`` and
+  ``storage/matrix-store``. Keep these files to avoid logging in as a new device and
+  losing access to encrypted messages.
+</details>
+
 ## Community Discord server and Strava club
 
 Please join the community supported [Discord](https://discord.gg/GMdn8F8) server and [Strava](https://www.strava.com/clubs/zoffline) club.
@@ -406,6 +474,7 @@ Docker
 * stravalib (https://stravalib.readthedocs.io/)
 * OPTIONAL: garth (https://pypi.org/project/garth/)
 * OPTIONAL: discord.py (https://discordpy.readthedocs.io/)
+* OPTIONAL: matrix-nio (https://matrix-nio.readthedocs.io/)
 
 
 ## Note
