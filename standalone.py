@@ -144,6 +144,22 @@ class CDNHandler(SimpleHTTPRequestHandler):
         fullpath = os.path.join(CDN_DIR, relpath)
         return fullpath
 
+    def try_serve_local(self):
+        # Serve locally provided files (cdn/ dir) first so offline overrides
+        # (DLC/Mochi content etc.) always win over the CDN proxy.
+        fullpath = self.translate_path(self.path)
+        if os.path.isfile(fullpath):
+            SimpleHTTPRequestHandler.do_GET(self)
+            return True
+        return False
+
+    def log_cdn_miss(self):
+        try:
+            with open(os.path.join(STORAGE_DIR, 'debug_traffic.log'), 'a') as fdbg:
+                fdbg.write('%s CDN MISS %s\n' % (datetime.now(), self.path))
+        except Exception:
+            pass
+
     def do_GET(self):
         # Check if client requested the map be overridden
         if self.path == '/gameassets/MapSchedule_v2.xml' and self.client_address[0] in zo.map_override:
@@ -164,14 +180,20 @@ class CDNHandler(SimpleHTTPRequestHandler):
             self.wfile.write(output.encode())
             del zo.climb_override[self.client_address[0]]
             return
+        if self.try_serve_local():
+            return
         if CDN_PROXY and self.path.startswith('/gameassets/') and not self.path.endswith('_ver_cur.xml') and not ('User-Agent' in self.headers and 'python-urllib3' in self.headers['User-Agent']):
             try:
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(PoolManager().request('GET', 'http://cdn.zwift.com%s' % self.path).data)
-                return
+                resp = PoolManager().request('GET', 'http://cdn.zwift.com%s' % self.path)
+                if resp.status == 200:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(resp.data)
+                    return
+                print('CDN proxy: %s -> HTTP %d' % (self.path, resp.status))
             except Exception as exc:
-                print('Error trying to proxy: %s' % repr(exc))
+                print('Error trying to proxy %s: %s' % (self.path, repr(exc)))
+        self.log_cdn_miss()
 
         SimpleHTTPRequestHandler.do_GET(self)
 

@@ -159,6 +159,41 @@ app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024
 db = SQLAlchemy()
 db.init_app(app)
 
+# Local mirror root for official DLC / CMS content (populated by
+# scripts/fetch_offline_dlc.py). Files dropped under storage/serve_root/<path>
+# are served for matching requests instead of the stub responses below.
+SERVE_ROOT = os.path.join(STORAGE_DIR, 'serve_root')
+
+# Log every API request to storage/debug_traffic.log. Used to discover new
+# endpoints requested by updated clients (e.g. Mochi video routes / DLC config).
+@app.after_request
+def log_request_to_debug_traffic(response):
+    try:
+        if request.path.startswith('/api/') or request.path.startswith('/experimentation/'):
+            with open(os.path.join(STORAGE_DIR, 'debug_traffic.log'), 'a') as fdbg:
+                fdbg.write('%s API %s %s -> %d\n' % (datetime.datetime.now(), request.method, request.path, response.status_code))
+    except Exception as exc:
+        logger.info('debug request log fail: %r' % exc)
+    return response
+
+
+@app.errorhandler(404)
+def api_not_found(e):
+    # Serve a locally placed file for any unmatched path (drop it under
+    # storage/serve_root/<full path>) and log the miss so new client endpoints
+    # can be discovered and satisfied without restarting.
+    try:
+        with open(os.path.join(STORAGE_DIR, 'debug_traffic.log'), 'a') as fdbg:
+            fdbg.write('%s UNMATCHED %s %s\n' % (datetime.datetime.now(), request.method, request.path))
+    except Exception:
+        pass
+    if request.path.startswith('/api/') or request.path.startswith('/gameassets/'):
+        candidate = os.path.normpath(os.path.join(SERVE_ROOT, request.path.lstrip('/')))
+        if candidate.startswith(SERVE_ROOT) and os.path.isfile(candidate):
+            resp = make_response(send_file(candidate))
+            return resp
+    return e
+
 online = {}
 ghosts_enabled = {}
 player_update_queue = {}
@@ -1559,6 +1594,17 @@ def api_empty_arrays():
 def api_assetcms(path):
     if path == 'delivery/tenant/production/static/asset/client_config/zwift/asset-cms-shared-artifacts/assets/client_config/partner_name_map.json/download':
         return jsonify({'intervalsicu': 'Intervals.icu'})
+    # Real DLC config / CMS content can be dropped under
+    # storage/serve_root/api/assetcms/<path> to serve the official payload offline.
+    # The official URLs end with a "/download" suffix; strip it for file lookup.
+    lookup = path[:-len('/download')] if path.endswith('/download') else path
+    candidate = os.path.normpath(os.path.join(SERVE_ROOT, 'api/assetcms', lookup))
+    if candidate.startswith(SERVE_ROOT) and os.path.isfile(candidate):
+        resp = send_file(candidate)
+        if lookup.endswith('.zip'):
+            resp.headers['Content-Type'] = 'application/zip'
+        return resp
+    logger.info('assetcms miss: %s' % path)
     return jsonify()
 
 def current_planned_workouts():
@@ -1827,9 +1873,32 @@ def api_clubs_club_my_clubs_summary():
 @app.route('/api/workout/progress', methods=['POST'])
 @app.route('/api/power-curve/power-profile/proto', methods=['GET'])
 @app.route('/api/coach/public/plan-settings', methods=['GET'])
-@app.route('/api/membership/profiles/me/feature-gate-access', methods=['GET'])
 def api_proto_empty():
+    # Allow a real AssetManifest protobuf to be served from
+    # storage/serve_root/api/game-asset-patching-service/manifest.
+    candidate = os.path.normpath(os.path.join(SERVE_ROOT, 'api/game-asset-patching-service/manifest'))
+    if 'game-asset-patching-service/manifest' in request.path and candidate.startswith(SERVE_ROOT) and os.path.isfile(candidate):
+        return send_file(candidate)
     return '', 200
+
+
+FEATURE_GATE_ACCESS_PREEXISTING = bytes.fromhex('0a00')  # FeatureGateAccessDecision{preexisting_access{}}
+
+
+@app.route('/api/game-asset-patching-service/<path:ppath>', methods=['GET'])
+def api_asset_patching_content(ppath):
+    # Patched assets (e.g. data/Worlds/world13/routes/routes16.xml) are served
+    # from storage/serve_root/api/game-asset-patching-service/<...> if present.
+    candidate = os.path.normpath(os.path.join(SERVE_ROOT, 'api/game-asset-patching-service', ppath))
+    if candidate.startswith(SERVE_ROOT) and os.path.isfile(candidate):
+        return send_file(candidate)
+    return '', 404
+
+
+@app.route('/api/membership/profiles/me/feature-gate-access', methods=['GET'])
+def api_feature_gate_access():
+    # Tell the client the feature (e.g. mochi video routes) is already entitled.
+    return FEATURE_GATE_ACCESS_PREEXISTING, 200, {'Content-Type': 'application/x-protobuf-lite'}
 
 @app.route('/api/game_info/version', methods=['GET'])
 def api_gameinfo_version():
@@ -4386,8 +4455,13 @@ def load_variants(file):
     variants = {}
     for v in vs.variants:
         variants[v.name] = v
-    if 'game_mochi' in variants and os.path.isfile('%s/mochi/watopian/watopian.manifest.json' % STORAGE_DIR):
-        variants['game_mochi'].values.fields['server_address'].string_value = 'https://cdn.zwift.com/mochi'
+    if 'game_mochi' in variants:
+        if os.path.isfile('%s/mochi/watopian/watopian.manifest.json' % STORAGE_DIR):
+            variants['game_mochi'].values.fields['server_address'].string_value = 'https://cdn.zwift.com/mochi'
+        else:
+            # No local video content: hide the feature instead of pointing the
+            # client at the official CDN, so offline play never leaks requests.
+            variants['game_mochi'].value = False
     return variants
 
 def create_variants_response(request, variants):
