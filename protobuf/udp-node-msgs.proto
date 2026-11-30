@@ -17,6 +17,7 @@ enum WA_TYPE {
 	WAT_RQ_PROF = 9; //proto::RequestProfileFromServer
 	WAT_INV_W = 10;  //proto::ReceiveInvitationWorldAttribute
 	WAT_KICKED = 11; //no payload
+	PLAYER_FITNESS_METRICS_UPDATED = 18; //no payload
 	WAT_WTIME = 100; //g_WorldTime := payload (GOD message, may be ignored if ZWIFT\CONFIG\IGNOREGODMESSAGES=1)
 	WAT_RTIME = 101; //BlimpEntity::SetRoadTime(payload), also GOD message
 	WAT_B_ACT = 102; //BikeEntity::PerformAction(payload)
@@ -136,7 +137,7 @@ message PlayerState {
 	//byte[2]: fallback course/getMapRevisionId
 	//byte[3]: realRideons (not counted yet in BikeEntity::m_rideons) @ BikeEntity::UpdateRideOns, see also BikeEntity::Update
 	optional uint32 f19 = 19;
-	//ZNETWORK_SerializeAux3: low 4 bits=POWERUP_TYPE; next 4 bits: BikeEntity.field_2B14+1; next 8 bits: road_id
+	//ZNETWORK_SerializeAux3: low 4 bits=POWERUP_TYPE; next 4 bits: BikeEntity.field_2B14+1; next 16 bits: road_id
 	// BikeEntity.field_2b16: true-> |= 0x2000000, false-> |= 0x1000000 (bits 24-25)
 	// bit 28: EbikeBoost::GetActiveBoostOption
 	optional uint32 aux3 = 20;

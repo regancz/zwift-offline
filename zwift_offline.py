@@ -13,7 +13,6 @@ import math
 import threading
 import re
 import smtplib
-import ssl
 import requests
 import json
 import base64
@@ -29,6 +28,7 @@ from shutil import copyfile
 from flask import Flask, request, jsonify, redirect, render_template, url_for, flash, session, make_response, send_file, send_from_directory
 from flask_login import UserMixin, AnonymousUserMixin, LoginManager, login_user, current_user, login_required, logout_user
 from gevent.pywsgi import WSGIServer
+from gevent import ssl
 from google.protobuf.json_format import MessageToDict, Parse
 from flask_sqlalchemy import SQLAlchemy
 from werkzeug.utils import secure_filename
@@ -39,6 +39,7 @@ from Crypto.Cipher import AES
 from Crypto.Random import get_random_bytes
 from collections import deque
 from itertools import islice
+from stravalib.client import Client
 
 sys.path.append(os.path.join(sys.path[0], 'protobuf')) # otherwise import in .proto does not work
 import udp_node_msgs_pb2
@@ -60,6 +61,7 @@ import playback_pb2
 import user_storage_pb2
 import fitness_pb2
 import structured_events_pb2
+import route_completion_achievement_pb2
 
 import online_sync
 import intervals_workouts
@@ -67,6 +69,8 @@ import trainingpeaks_workouts
 import workout_state
 import workouts_manifest
 from economy_config import refresh_economy_config_file
+import planned_workouts
+import free_strava
 
 logging.basicConfig(level=os.environ.get("LOGLEVEL", "INFO"))
 logger = logging.getLogger('zoffline')
@@ -139,13 +143,11 @@ if os.path.exists(GARMIN_DOMAIN_FILE):
         GARMIN_DOMAIN = f.readline().rstrip('\r\n')
 
 import warnings
-with warnings.catch_warnings():
-    from stravalib.client import Client
+warnings.simplefilter("ignore")
 
 from tokens import *
 
-# Android uses https for cdn
-app = Flask(__name__, static_folder='%s/cdn/gameassets' % SCRIPT_DIR, static_url_path='/gameassets', template_folder='%s/cdn/static/web/launcher' % SCRIPT_DIR)
+app = Flask(__name__, static_folder='%s/cdn/static' % SCRIPT_DIR, template_folder='%s/cdn/static/web/launcher' % SCRIPT_DIR)
 app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///{db}'.format(db=DATABASE_PATH)
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 if not os.path.exists(SECRET_KEY_FILE):
@@ -170,6 +172,9 @@ zwift_online_tokens = {}
 restarting = False
 restarting_in_minutes = 0
 reload_pacer_bots = False
+global_peloton_bots = {} # follower bots of RoboPacer pelotons (see peloton.py)
+peloton_manager = None
+solo_blob_manager = None # live group riding around the local player (see solo_blob.py)
 auto_group = {'id': None, 'road_id': None, 'is_forward': None, 'all': False, 'thread': None}
 
 with open(os.path.join(SCRIPT_DIR, "data", "climbs.txt")) as f:
@@ -343,6 +348,7 @@ class GoalMetrics(db.Model):
     weekGoalTimeMinutes = db.Column(db.Integer)
     lastUpdated = db.Column(db.Text)
     currentGoalSetting = db.Column(db.Text)
+    currentGoalSource = db.Column(db.Text)
 
 class Playback(db.Model):
     id = db.Column(db.Integer, primary_key=True)
@@ -379,6 +385,12 @@ class ActivityImage(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     player_id = db.Column(db.Integer, nullable=False)
     activity_id = db.Column(db.Integer, nullable=False)
+
+class ActivityMedia(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    player_id = db.Column(db.Integer, nullable=False)
+    activity_id = db.Column(db.Integer, nullable=False)
+    content_type = db.Column(db.Text, nullable=False)
 
 class PowerCurve(db.Model):
     id = db.Column(db.Integer, primary_key=True)
@@ -461,6 +473,7 @@ courses_lookup = {
     15: 'Paris',
     16: 'Gravel Mountain',  # event specific
     17: 'Scotland'
+    # 18 is Mochi (video routes), not adding as joining players there is not possible
 }
 
 
@@ -469,7 +482,7 @@ def get_online():
     for p_id in online:
         player_state = online[p_id]
         course = get_course(player_state)
-        course_name = courses_lookup[course]
+        course_name = courses_lookup.get(course, 'Zwift')
         if course_name == 'Richmond':
             online_in_region.richmond += 1
         elif course_name == 'Watopia':
@@ -513,6 +526,8 @@ def get_partial_profile(player_id):
                 if f.id == 1766985504: #crc32 of "PACE PARTNER - ROUTE"
                     partial_profile.route = toSigned(f.number_value, 4) if f.number_value >= 0 else -toSigned(-f.number_value, 4)
                     break
+        elif player_id in global_peloton_bots.keys():
+            profile = global_peloton_bots[player_id].profile
         elif player_id in global_bots.keys():
             profile = global_bots[player_id].profile
         elif player_id > 10000000:
@@ -552,7 +567,7 @@ def get_course(state):
     return (state.f19 & 0xff0000) >> 16
 
 def road_id(state):
-    return (state.aux3 & 0xff00) >> 8
+    return (state.aux3 >> 8) & 0xffff
 
 def is_forward(state):
     return (state.f19 & 4) != 0
@@ -791,19 +806,67 @@ def reset(username):
     return render_template("reset.html", username=current_user.username)
 
 
+def strava_upload_method(player_id):
+    file = '%s/%s/strava_upload_method.txt' % (STORAGE_DIR, player_id)
+    if not os.path.exists(file):
+        return 'paid'
+    with open(file) as f:
+        return f.readline().rstrip('\r\n')
+
+
 @app.route("/strava/<username>/", methods=["GET", "POST"])
 @login_required
 def strava(username):
     profile_dir = '%s/%s' % (STORAGE_DIR, current_user.player_id)
     api = '%s/strava_api.bin' % profile_dir
     token = os.path.isfile('%s/strava_token.txt' % profile_dir)
+    cookie_file = '%s/strava4_session.txt' % profile_dir
+    cookie = ''
+    if os.path.isfile(cookie_file):
+        with open(cookie_file) as f:
+            cookie = f.readline().rstrip('\r\n')
+    method = strava_upload_method(current_user.player_id)
     if request.method == "POST":
-        if request.form['client_id'] == "" or request.form['client_secret'] == "":
+        if '_strava4_session' in request.form:
+            if request.form['_strava4_session'] == "":
+                flash("Session cookie can't be empty.")
+            else:
+                cookie = request.form['_strava4_session']
+                with open(cookie_file, 'w') as f:
+                    f.write(cookie)
+                flash("Session cookie saved.")
+        elif 'method' in request.form:
+            if request.form['method'] in ('paid', 'free'):
+                method = request.form['method']
+                with open('%s/strava_upload_method.txt' % profile_dir, 'w') as f:
+                    f.write(method)
+                flash("Strava upload method saved.")
+        elif request.form['client_id'] == "" or request.form['client_secret'] == "":
             flash("Client ID and secret can't be empty.")
-            return render_template("strava.html", username=current_user.username, token=token)
-        encrypt_credentials(api, (request.form['client_id'], request.form['client_secret']))
+        else:
+            encrypt_credentials(api, (request.form['client_id'], request.form['client_secret']))
     cred = decrypt_credentials(api)
-    return render_template("strava.html", username=current_user.username, cid=cred[0], cs=cred[1], token=token)
+    return render_template("strava.html", username=current_user.username, cid=cred[0], cs=cred[1], token=token, cookie=cookie, method=method)
+
+
+@app.route("/strava/<username>/test", methods=["GET"])
+@login_required
+def strava_test(username):
+    cookie_file = '%s/%s/strava4_session.txt' % (STORAGE_DIR, current_user.player_id)
+    if not os.path.isfile(cookie_file):
+        flash("No session configured.")
+        return redirect(url_for('strava', username=current_user.username))
+    try:
+        with open(cookie_file) as f:
+            cookie = f.readline().rstrip('\r\n')
+        if free_strava.check_session(cookie):
+            flash("Session is valid.")
+        else:
+            flash("Session is not valid. Update the cookie.")
+    except Exception as exc:
+        logger.warning("strava_test: %s" % repr(exc))
+        flash("Could not reach Strava. Check your internet connection.")
+    return redirect(url_for('strava', username=current_user.username))
 
 
 @app.route("/strava_auth", methods=['GET'])
@@ -934,12 +997,15 @@ def load_intervals_workout_metadata(player_id):
     return load_workout_metadata(player_id, 'intervals-icu')
 
 
-def save_intervals_workout_metadata(player_id, event, filename):
-    return save_workout_metadata(player_id, 'intervals-icu', event, filename)
-
-
-def clear_intervals_workout_metadata(player_id):
-    clear_workout_metadata(player_id, 'intervals-icu')
+def clear_intervals_workout_metadata(player_id, event_id=None):
+    entries = workout_state.metadata_entries(load_intervals_workout_metadata(player_id))
+    removed = entries if event_id is None else [item for item in entries
+                                              if str(item.get('event_id')) == str(event_id)]
+    planned_workouts.remove_workouts(STORAGE_DIR, removed)
+    if event_id is None:
+        clear_workout_metadata(player_id, 'intervals-icu')
+    else:
+        workout_state.remove_metadata_entry(STORAGE_DIR, player_id, 'intervals-icu', event_id)
 
 
 def load_active_workout_provider(player_id):
@@ -976,7 +1042,8 @@ def clear_managed_workouts_for_provider(player_id, provider, clear_metadata=True
     prefixes = managed_workout_prefixes(provider)
     for prefix in prefixes:
         remove_player_zfiles_by_prefix(player_id, 'customworkouts', prefix)
-    if prefixes:
+    if prefixes and os.path.isfile(workouts_manifest.manifest_file(
+            os.path.join(STORAGE_DIR, str(player_id), 'customworkouts'))):
         workouts_manifest.remove_prefixed_workouts(os.path.join(STORAGE_DIR, str(player_id), 'customworkouts'), prefixes)
     if provider == 'intervals-icu' and clear_metadata:
         clear_intervals_workout_metadata(player_id)
@@ -987,14 +1054,17 @@ def current_workout_sync_status(player_id, provider=None):
     if not provider:
         return None
     metadata = load_workout_metadata(player_id, provider)
-    if not metadata:
+    if not workout_state.metadata_entries(metadata):
         return {
             'provider': provider,
             'metadata': None,
             'server_file_exists': False,
         }
     filename = metadata.get('filename')
-    server_file = os.path.join(STORAGE_DIR, str(player_id), 'customworkouts', filename) if filename else ''
+    cached = planned_workouts.cache_file(STORAGE_DIR, metadata.get('workout_id')) if provider == 'intervals-icu' else None
+    server_file = str(cached) if cached else ''
+    if not server_file and filename:
+        server_file = os.path.join(STORAGE_DIR, str(player_id), 'customworkouts', filename)
     return {
         'provider': provider,
         'metadata': metadata,
@@ -1011,7 +1081,7 @@ def activate_workout_provider(player_id, provider):
         clear_managed_workouts_for_provider(player_id, 'intervals-icu')
 
 
-def sync_intervals_workout_for_player(player_id):
+def sync_intervals_workout_for_player(player_id, timeout=30):
     intervals_credentials = '%s/%s/intervals_credentials.bin' % (STORAGE_DIR, player_id)
     if not os.path.exists(intervals_credentials):
         return {"status": "missing_credentials", "message": "Intervals.icu credentials are not configured."}
@@ -1019,17 +1089,17 @@ def sync_intervals_workout_for_player(player_id):
     if not athlete_id or not api_key:
         return {"status": "missing_credentials", "message": "Intervals.icu credentials are incomplete."}
 
+    previous = workout_state.metadata_entries(load_intervals_workout_metadata(player_id))
+    by_event = {str(item.get('event_id')): item for item in previous}
     activate_workout_provider(player_id, 'intervals-icu')
-    stored = {}
+    entries = []
 
-    def store_workout(filename, content, event):
-        clear_managed_workouts_for_provider(player_id, 'intervals-icu', clear_metadata=False)
-        stored['zfile'] = save_player_zfile(player_id, 'customworkouts', filename, content)
-        update_workouts_manifest(player_id, 'customworkouts', filename, content)
-        stored['metadata'] = save_intervals_workout_metadata(player_id, event, filename)
+    def store_workout(_filename, content, event):
+        entries.append(planned_workouts.store_workout(
+            STORAGE_DIR, event, content, by_event.get(str(event['id']))))
 
     try:
-        result = intervals_workouts.sync_workout(athlete_id, api_key, store_workout)
+        result = intervals_workouts.sync_workout(athlete_id, api_key, store_workout, timeout=timeout)
         if result['status'] == 'no_workout':
             clear_managed_workouts_for_provider(player_id, 'intervals-icu')
             return {
@@ -1038,6 +1108,18 @@ def sync_intervals_workout_for_player(player_id):
                 'message': 'No Intervals.icu workout found for today.',
             }
         if result['status'] == 'synced':
+            workout_state.save_metadata_collection(STORAGE_DIR, player_id, 'intervals-icu', entries)
+            planned_workouts.remove_workouts(STORAGE_DIR, previous, {item['workout_id'] for item in entries})
+            # Retire copies made by the former zfiles importer only after a
+            # successful import; other custom workouts stay in the library.
+            if any(row.filename.startswith('intervals-icu-') for row in
+                   Zfile.query.filter_by(player_id=player_id, folder='customworkouts')):
+                clear_managed_workouts_for_provider(player_id, 'intervals-icu', clear_metadata=False)
+                manifest = Zfile.query.filter_by(player_id=player_id, folder='customworkouts',
+                                                filename=workouts_manifest.MANIFEST_FILENAME).first()
+                if manifest:
+                    manifest.timestamp = int(time.time())
+                    db.session.commit()
             sync_status = current_workout_sync_status(player_id, 'intervals-icu')
             return {
                 **result,
@@ -1101,11 +1183,13 @@ def profile(username):
     profile_dir = os.path.join(STORAGE_DIR, str(current_user.player_id))
     file = os.path.join(profile_dir, 'zwift_credentials.bin')
     cred = decrypt_credentials(file)
+    upload = os.path.join(profile_dir, 'zwift_upload.txt')
+    click = os.path.join(profile_dir, 'zwift_click.txt')
     if request.method == "POST":
         if request.form['username'] == "" or request.form['password'] == "":
             flash("Zwift credentials can't be empty.")
             return render_template("profile.html", username=current_user.username)
-        if not request.form.get("zwift_profile") and not request.form.get("achievements") and not request.form.get("save_zwift"):
+        if not any ([request.form.get("zwift_profile"), request.form.get("achievements"), request.form.get("zwift_upload"), request.form.get("zwift_click")]):
             flash("Select at least one option.")
             return render_template("profile.html", username=current_user.username, uname=cred[0], passw=cred[1])
         username = request.form['username']
@@ -1137,8 +1221,10 @@ def profile(username):
                         with open(achievements_file, 'wb') as f:
                             f.write(achievements)
                     online_sync.logout(session, refresh_token)
-                    if request.form.get("save_zwift"):
+                    if request.form.get("zwift_upload") or request.form.get("zwift_click"):
                         encrypt_credentials(file, (username, password))
+                    save_option(request.form.get("zwift_upload"), upload)
+                    save_option(request.form.get("zwift_click"), click)
                 except Exception as exc:
                     logger.warning('Zwift profile: %s' % repr(exc))
                     flash("Error downloading profile.")
@@ -1148,7 +1234,7 @@ def profile(username):
                 flash("Invalid username or password.")
                 return render_template("profile.html", username=current_user.username)
         return redirect(url_for('settings', username=current_user.username))
-    return render_template("profile.html", username=current_user.username, uname=cred[0], passw=cred[1])
+    return render_template("profile.html", username=current_user.username, uname=cred[0], passw=cred[1], upload=os.path.isfile(upload), click=os.path.isfile(click))
 
 
 @app.route("/garmin/<username>/", methods=["GET", "POST"])
@@ -1277,7 +1363,7 @@ def send_restarting_message():
         if restarting and restarting_in_minutes == 0:
             message = 'See you later! Look for the back online message.'
             send_message(message)
-            discord.send_message(message)
+            chat_bridges.send_message(message)
             time.sleep(6)
             os.kill(os.getpid(), signal.SIGINT)
 
@@ -1292,7 +1378,7 @@ def restart_server():
         restarting_in_minutes = 10
         send_restarting_message_thread = threading.Thread(target=send_restarting_message)
         send_restarting_message_thread.start()
-        discord.send_message('Restarting / Shutting down in %s minutes. Save your progress or continue riding until server is back online' % restarting_in_minutes)
+        chat_bridges.send_message('Restarting / Shutting down in %s minutes. Save your progress or continue riding until server is back online' % restarting_in_minutes)
     return redirect(url_for('user_home', username=current_user.username))
 
 
@@ -1306,7 +1392,7 @@ def cancel_restart_server():
         restarting_in_minutes = 0
         message = 'Restart of the server has been cancelled. Ride on!'
         send_message(message)
-        discord.send_message(message)
+        chat_bridges.send_message(message)
     return redirect(url_for('user_home', username=current_user.username))
 
 
@@ -1316,6 +1402,8 @@ def reload_bots():
     global reload_pacer_bots
     if bool(current_user.is_admin):
         reload_pacer_bots = True
+        if peloton_manager:
+            peloton_manager.request_reload()
     return redirect(url_for('user_home', username=current_user.username))
 
 
@@ -1359,7 +1447,7 @@ def download_avatarLarge(player_id):
 @login_required
 def delete(filename):
     credentials = ['zwift_credentials.bin', 'intervals_credentials.bin']
-    strava = ['strava_api.bin', 'strava_token.txt']
+    strava = ['strava_api.bin', 'strava_token.txt', 'strava4_session.txt']
     garmin = ['garmin_credentials.bin', 'garth/oauth1_token.json']
     if filename not in credentials + strava + garmin:
         return '', 403
@@ -1464,18 +1552,101 @@ def api_eventfeed():
 @app.route('/api/subscription/plan', methods=['GET'])
 @app.route('/api/quest/quests/all-quests', methods=['GET'])
 @app.route('/api/quest/quests/my-quests', methods=['GET'])
-@app.route('/api/workout/schedule/list', methods=['GET'])
 def api_empty_arrays():
     return jsonify([])
 
 @app.route('/api/assetcms/<path:path>', methods=['GET'])
 def api_assetcms(path):
+    if path == 'delivery/tenant/production/static/asset/client_config/zwift/asset-cms-shared-artifacts/assets/client_config/partner_name_map.json/download':
+        return jsonify({'intervalsicu': 'Intervals.icu'})
     return jsonify()
+
+def current_planned_workouts():
+    if request.args.get('sport', 'CYCLING').upper() != 'CYCLING':
+        return []
+    return planned_workouts_for_player(current_user.player_id)
+
+
+def current_planned_workout(workout_id=None):
+    return next((item for item in current_planned_workouts()
+                 if workout_id is None or item['id'] == workout_id), None)
+
+
+def planned_workouts_for_player(player_id):
+    if resolve_workout_provider_for_player(player_id) != 'intervals-icu':
+        return []
+    entries = workout_state.metadata_entries(load_intervals_workout_metadata(player_id))
+    result, seen = [], set()
+    for metadata in entries:
+        workout = planned_workouts.build_workout(
+            STORAGE_DIR, player_id, metadata,
+            lambda workout_id: 'https://cdn.zwift.com' + url_for(
+                'api_planned_workout_cdn_download', workout_id=workout_id))
+        if workout and workout['id'] not in seen:
+            seen.add(workout['id'])
+            result.append(workout)
+    return result
+
+
+def planned_workout_json(payload):
+    response = jsonify(payload)
+    response.headers['Cache-Control'] = 'private, no-store'
+    return response
+
+
+@app.route('/api/workout/schedule/list', methods=['GET'])
+@jwt_to_session_cookie
+@login_required
+def api_workout_schedule_list():
+    return planned_workout_json([workout['schedule'] for workout in current_planned_workouts()])
+
+
+@app.route('/api/head-unit-bff/game-home', methods=['GET'])
+@jwt_to_session_cookie
+@login_required
+def api_game_home():
+    workout = current_planned_workout()
+    return planned_workout_json(workout['home'] if workout else {})
+
+
+@app.route('/api/head-unit-bff/carousels/for-you', methods=['GET'])
+@jwt_to_session_cookie
+@login_required
+def api_for_you():
+    cards = [{
+        'recommendationType': 'workout', 'workoutUUID': workout['id'],
+        'workoutHash': None, 'assetUrl': workout['schedule']['workoutUri'],
+        'providerId': workout['schedule']['trainingProviderId'], 'provider': None,
+        'scheduleId': workout['schedule']['scheduleId'], 'score': 1.0,
+        'explanation': None, 'sourceData': None, 'source': 'SCHEDULED',
+        'sourceId': workout['schedule']['scheduleId'], 'ribbon': None,
+        'recommendedDurationMinutes': None,
+    } for workout in current_planned_workouts()]
+    return planned_workout_json(cards)
+
+
+@app.route('/api/workout/workouts/<workout_id>', methods=['GET'])
+@jwt_to_session_cookie
+@login_required
+def api_planned_workout(workout_id):
+    workout = current_planned_workout(workout_id)
+    if not workout:
+        return '', 404
+    return planned_workout_json(workout['schedule']['workoutSummary'])
+
+
+@app.route('/tp-workouts/intervalsicu/<uuid:workout_id>.zwo', methods=['GET'])
+def api_planned_workout_cdn_download(workout_id):
+    return send_from_directory(planned_workouts.cache_dir(STORAGE_DIR), str(workout_id) + '.zwo',
+                               mimetype='application/xml')
+
 
 @app.route('/api/head-unit-bff/<path:path>', methods=['GET'])
 def api_head_unit_bff(path):
     if path == "carousels/home-challenges":
         return jsonify({"items":[]})
+    if path == "crm":
+        return jsonify({})
     return jsonify([])
 
 def activity_moving_time(activity):
@@ -1543,6 +1714,10 @@ def api_activity_feed_service_v2(feed_type, profile_id=None):
     # todo: favorites, followees (showing all for now)
     ret = select_activities_json(profile_id, limit, start_after, in_progress)
     return jsonify(ret)
+
+@app.route('/api/activity-feed-service-v2/profiles/<int:profile_id>/activities/recoverable', methods=['GET'])
+def api_activity_feed_service_v2_profiles_activities_recoverable(profile_id):
+    return jsonify({"activity": None})
 
 def create_activity_file(fit_file, small_file, full_file=None):
     data = {"powerInWatts": [], "cadencePerMin": [], "heartRate": [], "distanceInCm": [], "speedInCmPerSec": [], "timeInSec": [], "altitudeInCm": [], "latlng": []}
@@ -1651,6 +1826,8 @@ def api_clubs_club_my_clubs_summary():
 @app.route('/api/game-asset-patching-service/manifest', methods=['GET'])
 @app.route('/api/workout/progress', methods=['POST'])
 @app.route('/api/power-curve/power-profile/proto', methods=['GET'])
+@app.route('/api/coach/public/plan-settings', methods=['GET'])
+@app.route('/api/membership/profiles/me/feature-gate-access', methods=['GET'])
 def api_proto_empty():
     return '', 200
 
@@ -1669,6 +1846,19 @@ def api_gameinfo():
         r.mimetype = 'application/json'
         return r
 
+def sync_workout_at_game_login(player_id):
+    # Game login also runs when Android reuses a saved authentication token.
+    # Keep failures separate from authentication and leave other providers alone.
+    try:
+        if resolve_workout_provider_for_player(player_id) != 'intervals-icu':
+            return
+        result = sync_intervals_workout_for_player(player_id, timeout=(2, 3))
+        logger.info('Game login workout sync: player=%s status=%s',
+                    player_id, result.get('status', 'unknown'))
+    except Exception:
+        logger.warning('Game login workout sync failed for player %s; continuing login', player_id)
+
+
 @app.route('/api/users/login', methods=['POST'])
 @jwt_to_session_cookie
 @login_required
@@ -1676,6 +1866,8 @@ def api_users_login():
     req = login_pb2.LoginRequest()
     req.ParseFromString(request.stream.read())
     player_id = current_user.player_id
+    if 'android' in request.headers.get('User-Agent', '').lower():
+        sync_workout_at_game_login(player_id)
     global_relay[player_id] = Relay(req.key)
     ghosts_enabled[player_id] = current_user.enable_ghosts
 
@@ -2010,15 +2202,11 @@ def api_zfiles_delete(file_id):
 def custom_style(filename):
     return send_from_directory('%s/cdn/style' % SCRIPT_DIR, filename)
 
-@app.route('/static/web/launcher/<path:filename>')
-def static_web_launcher(filename):
-    return send_from_directory('%s/cdn/static/web/launcher' % SCRIPT_DIR, filename)
 
-# Android uses https for schedules, redirect to http to enable proxy
-@app.route('/gameassets/MapSchedule_v2.xml')
-@app.route('/gameassets/PortalRoadSchedule_v1.xml')
-def gameassets_schedule():
-    return redirect('http://cdn.zwift.com%s' % request.path)
+# Launcher 1.1.17 uses https for gameassets, redirect to http to enable proxy
+@app.route('/gameassets/<path:filename>')
+def gameassets(filename):
+    return redirect('http://cdn.zwift.com/gameassets/%s' % filename)
 
 
 @app.route('/api/telemetry/config', methods=['GET'])
@@ -2109,7 +2297,8 @@ def update_entitlements(profile):
     e.id = -1
     e.status = profile_pb2.ProfileEntitlement.ProfileEntitlementStatus.ACTIVE
     if os.path.isfile('%s/unlock_entitlements.txt' % STORAGE_DIR) or os.path.isfile('%s/unlock_all_equipment.txt' % STORAGE_DIR):
-        ent = json.load(open('%s/data/entitlements.txt' % SCRIPT_DIR))
+        with open('%s/data/entitlements.txt' % SCRIPT_DIR) as f:
+            ent = json.load(f)
         entitlements = list(range(ent['first'], ent['last'] + 1))
         if os.path.isfile('%s/unlock_all_equipment.txt' % STORAGE_DIR):
             entitlements.extend(list(range(1, ent['first'])))
@@ -2409,6 +2598,34 @@ def api_profiles_activities_images(player_id, activity_id):
         f.write(image.jpg)
     return jsonify({"id": row.id, "id_str": str(row.id)})
 
+@app.route('/api/profiles/<int:player_id>/activities/<int:activity_id>/medias', methods=['POST'])
+@jwt_to_session_cookie
+@login_required
+def api_profiles_activities_medias(player_id, activity_id):
+    req = activity_pb2.ActivityMediaSaveRequest()
+    req.ParseFromString(request.stream.read())
+    row = ActivityMedia(player_id=player_id, activity_id=activity_id, content_type=req.content_type)
+    db.session.add(row)
+    db.session.commit()
+    result = activity_pb2.ActivityMediaSaveResult()
+    result.upload_url = 'https://us-or-rly101.zwift.com/uploads/media/%s' % row.id
+    result.expiration_in_millis = int(time.time() * 1000) + 15 * 60 * 1000
+    result.signed_headers['Content-Type'].values.append(req.content_type)
+    return result.SerializeToString(), 200
+
+@app.route('/uploads/media/<int:media_id>', methods=['PUT'])
+def uploads_media(media_id):
+    row = db.session.get(ActivityMedia, media_id)
+    if not row:
+        return '', 400
+    medias_dir = '%s/%s/medias' % (STORAGE_DIR, row.player_id)
+    if not make_dir(medias_dir):
+        return '', 400
+    ext = 'mov' if 'quicktime' in row.content_type else 'mp4'
+    with open('%s/%s.%s' % (medias_dir, row.id, ext), 'wb') as f:
+        f.write(request.stream.read())
+    return '', 200
+
 def time_since(date):
     seconds = (world_time() - date) // 1000
     interval = seconds // 31536000
@@ -2494,6 +2711,8 @@ def api_profiles():
         else:
             if p_id in global_pace_partners.keys():
                 profile = global_pace_partners[p_id].profile
+            elif p_id in global_peloton_bots.keys():
+                profile = global_peloton_bots[p_id].profile
             elif p_id in global_bots.keys():
                 profile = global_bots[p_id].profile
             else:
@@ -2606,6 +2825,23 @@ def strava_upload(player_id, activity):
         logger.warning("Strava upload failed. No internet? %s" % repr(exc))
 
 
+def free_strava_upload(player_id, activity, photos):
+    file = '%s/%s/strava4_session.txt' % (STORAGE_DIR, player_id)
+    if not os.path.exists(file):
+        logger.info("strava4_session.txt missing, skip free Strava activity update")
+        return
+    try:
+        with open(file) as f:
+            cookie = f.readline().rstrip('\r\n')
+    except Exception as exc:
+        logger.warning("Failed to read %s. Skipping free Strava upload attempt: %s" % (file, repr(exc)))
+        return
+    try:
+        free_strava.upload_activity(cookie, activity.fit_filename, activity.fit, activity.name, photos=photos)
+    except Exception as exc:
+        logger.warning("Free Strava upload failed. No internet? %s" % repr(exc))
+
+
 def garmin_upload(player_id, activity):
     try:
         import garth
@@ -2655,8 +2891,8 @@ def intervals_upload(player_id, activity):
     workout_metadata = load_intervals_workout_metadata(player_id)
     try:
         result = intervals_workouts.upload_activity(athlete_id, api_key, activity, workout_metadata=workout_metadata)
-        if result.get('paired'):
-            clear_intervals_workout_metadata(player_id)
+        if result.get('paired') and result.get('paired_event_id') is not None:
+            clear_intervals_workout_metadata(player_id, result.get('paired_event_id'))
     except Exception as exc:
         logger.warning("Intervals.icu upload failed. No internet? %s" % repr(exc))
 
@@ -2679,7 +2915,7 @@ def get_zwift_online_tokens(player_id):
 
 def zwift_upload(player_id, activity):
     tokens = get_zwift_online_tokens(player_id)
-    if tokens['access_token']:
+    if tokens['access_token'] and os.path.isfile("%s/%s/zwift_upload.txt" % (STORAGE_DIR, player_id)):
         with requests.session() as session:
             try:
                 activity.player_id = online_sync.get_player_id(session, tokens['access_token'])
@@ -2745,8 +2981,11 @@ def save_ghost(player_id, name):
         with open(f, 'wb') as fd:
             fd.write(ghosts.rec.SerializeToString())
 
-def activity_uploads(player_id, activity):
-    strava_upload(player_id, activity)
+def activity_uploads(player_id, activity, photos):
+    if strava_upload_method(player_id) == 'free':
+        free_strava_upload(player_id, activity, photos)
+    else:
+        strava_upload(player_id, activity)
     garmin_upload(player_id, activity)
     runalyze_upload(player_id, activity)
     intervals_upload(player_id, activity)
@@ -2789,11 +3028,22 @@ def api_profiles_activities_id(player_id, activity_id):
         save_ghost(player_id, secure_filename(activity.name))
     if activity.sport == profile_pb2.Sport.CYCLING and activity.distanceInMeters >= 2000:
         update_streaks(player_id, activity)
+        player_update = udp_node_msgs_pb2.WorldAttribute()
+        player_update.server_realm = udp_node_msgs_pb2.ZofflineConstants.RealmID
+        player_update.wa_type = udp_node_msgs_pb2.WA_TYPE.PLAYER_FITNESS_METRICS_UPDATED
+        player_update.world_time_born = world_time()
+        player_update.world_time_expire = world_time() + 60000
+        player_update.timestamp = int(time.time() * 1000000)
+        enqueue_player_update(player_id, player_update.SerializeToString())
     # For using with upload_activity
     with open('%s/%s/last_activity.bin' % (STORAGE_DIR, player_id), 'wb') as f:
         f.write(stream)
+    photos = [path for img in ActivityImage.query.filter_by(player_id=player_id, activity_id=activity.id)
+              if os.path.exists(path := '%s/%s/images/%s.jpg' % (STORAGE_DIR, player_id, img.id))]
+    photos.extend([path for media in ActivityMedia.query.filter_by(player_id=player_id, activity_id=activity.id)
+              if os.path.exists(path := '%s/%s/medias/%s.%s' % (STORAGE_DIR, player_id, media.id, 'mov' if 'quicktime' in media.content_type else 'mp4'))])
     # Upload in separate thread to avoid client freezing if it takes longer than expected
-    upload = threading.Thread(target=activity_uploads, args=(player_id, activity))
+    upload = threading.Thread(target=activity_uploads, args=(player_id, activity, photos))
     upload.start()
     return response, 200
 
@@ -2823,7 +3073,7 @@ def api_profiles_activities_rideon(receiving_player_id):
 
     receiver = get_partial_profile(receiving_player_id)
     message = 'Ride on ' + receiver.first_name + ' ' + receiver.last_name + '!'
-    discord.send_message(message, sending_player_id)
+    chat_bridges.send_message(message, sending_player_id)
     return '{}', 200
 
 def stime_to_timestamp(stime):
@@ -3201,7 +3451,7 @@ def fill_in_goal_progress(goal, player_id):
                     WHERE player_id = :p AND sport = :s
                     AND strftime('%s', start_date) >= strftime('%s', :f)
                     AND strftime('%s', start_date) <= strftime('%s', :l)"""
-    args = {"p": player_id, "s": goal.sport, "f": first_dt, "l": last_dt}
+    args = {"p": player_id, "s": goal.sport, "f": first_dt.isoformat(), "l": last_dt.isoformat()}
     if goal.type == goal_pb2.GoalType.DISTANCE:
         distance = db.session.execute(sqlalchemy.text('SELECT SUM(distanceInMeters) %s' % common_sql), args).first()[0]
         if distance:
@@ -3445,6 +3695,9 @@ def relay_worlds_generic(server_realm=None, player_id=None):
             pace_partner_variables = global_pace_partners[p_id]
             pace_partner = pace_partner_variables.route.states[pace_partner_variables.position]
             add_player_to_world(pace_partner, course_world, is_pace_partner=True)
+        peloton_bots = global_peloton_bots
+        for p_id in peloton_bots.keys():
+            add_player_to_world(peloton_bots[p_id].route.states[0], course_world, is_bot=True)
         for p_id in global_bots.keys():
             bot_variables = global_bots[p_id]
             bot = bot_variables.route.states[bot_variables.position]
@@ -3625,6 +3878,8 @@ def relay_worlds_id_join(server_realm):
 
 
 @app.route('/relay/worlds/<int:server_realm>/players/<int:player_id>', methods=['GET'])
+@jwt_to_session_cookie
+@login_required
 def relay_worlds_id_players_id(server_realm, player_id):
     if player_id in online.keys():
         player = online[player_id]
@@ -3635,9 +3890,16 @@ def relay_worlds_id_players_id(server_realm, player_id):
         state.world = get_course(state)
         state.route = get_partial_profile(player_id).route
         return state.SerializeToString()
+    if player_id in global_peloton_bots.keys():
+        return global_peloton_bots[player_id].route.states[0].SerializeToString()
     if player_id in global_bots.keys():
         bot = global_bots[player_id]
         return bot.route.states[bot.position].SerializeToString()
+    if 10000000 > player_id > 9000000 and current_user.player_id in global_bookmarks.keys():
+        bookmarks = global_bookmarks[current_user.player_id]
+        if player_id in bookmarks.keys():
+            bookmarks[player_id].state.worldTime = world_time()
+            return bookmarks[player_id].state.SerializeToString()
     return '', 404
 
 
@@ -3723,6 +3985,18 @@ def relay_worlds_attributes():
                     if command == 'disperse':
                         for bot in global_bots.keys():
                             global_bots[bot].position = random.randrange(len(global_bots[bot].route.states))
+                elif (command == 'peloton' or command.startswith('peloton ')) and is_admin(current_user):
+                    if peloton_manager:
+                        reply = peloton_manager.chat_command(state, command[len('peloton'):])
+                    else:
+                        reply = 'No RoboPacers loaded (storage/robopacers)'
+                    send_message(reply, recipients=[chat_message.player_id])
+                elif (command == 'blob' or command.startswith('blob ')) and is_admin(current_user):
+                    if solo_blob_manager:
+                        reply = solo_blob_manager.chat_command(chat_message.player_id, command[len('blob'):])
+                    else:
+                        reply = 'Solo blob not available'
+                    send_message(reply, recipients=[chat_message.player_id])
                 elif command == 'position':
                     logger.info('course %s road %s isForward %s roadTime %s route %s' % (get_course(state), road_id(state), is_forward(state), state.roadTime, state.route))
                 elif command.startswith('bookmark') and len(command) > 9:
@@ -3731,7 +4005,12 @@ def relay_worlds_attributes():
                 else:
                     send_message('Invalid command: %s' % command, recipients=[chat_message.player_id])
                 return '', 201
-        discord.send_message(chat_message.message, chat_message.player_id)
+        chat_bridges.send_message(chat_message.message, chat_message.player_id)
+    # gestures (elbow flick, hammer, toast, bell) steer the solo blob group
+    if player_update.wa_type == udp_node_msgs_pb2.WA_TYPE.WAT_B_ACT and solo_blob_manager:
+        reply = solo_blob_manager.on_raw_gesture(current_user.player_id, player_update.payload)
+        if reply:
+            send_message(reply, recipients=[current_user.player_id])
     for receiving_player_id in online.keys():
         should_receive = False
         # Chat message
@@ -3950,6 +4229,41 @@ def api_route_results_completion_stats_all():
     response = {"response": {"stats": current_page}, "hasPreviousPage": page > 0, "hasNextPage": page < page_count - 1, "pageCount": page_count}
     return jsonify(response)
 
+@app.route('/api/achievement/route-completion-achievements', methods=['GET'])
+@jwt_to_session_cookie
+@login_required
+def api_achievement_route_completion_achievements():
+    response = route_completion_achievement_pb2.LoadPlayerRouteCompletionAchievementsResponse()
+    with open(os.path.join(SCRIPT_DIR, "data", "route_completion_achievement.txt")) as f:
+        Parse(f.read(), response)
+    unlocks_file = os.path.join(STORAGE_DIR, str(current_user.player_id), 'route_completion_achievements.bin')
+    if os.path.isfile(unlocks_file):
+        unlocks = route_completion_achievement_pb2.RouteCompletionAchievementUnlockRequest()
+        with open(unlocks_file, 'rb') as f:
+            unlocks.ParseFromString(f.read())
+        for achievement in response.achievements:
+            if achievement.achievement_uuid in unlocks.achievement_uuids:
+                achievement.unlocked = True
+    return response.SerializeToString(), 200
+
+@app.route('/api/achievement/route-completion-achievement-unlocks', methods=['POST'])
+@jwt_to_session_cookie
+@login_required
+def api_achievement_route_completion_achievement_unlocks():
+    new = route_completion_achievement_pb2.RouteCompletionAchievementUnlockRequest()
+    new.ParseFromString(request.stream.read())
+    unlocks_file = os.path.join(STORAGE_DIR, str(current_user.player_id), 'route_completion_achievements.bin')
+    unlocks = route_completion_achievement_pb2.RouteCompletionAchievementUnlockRequest()
+    if os.path.isfile(unlocks_file):
+        with open(unlocks_file, 'rb') as f:
+            unlocks.ParseFromString(f.read())
+    for achievement_uuid in new.achievement_uuids:
+        if achievement_uuid not in unlocks.achievement_uuids:
+            unlocks.achievement_uuids.append(achievement_uuid)
+    with open(unlocks_file, 'wb') as f:
+        f.write(unlocks.SerializeToString())
+    return '', 202
+
 @app.route('/api/race-results', methods=['POST'])
 @jwt_to_session_cookie
 @login_required
@@ -4055,15 +4369,23 @@ def relay_worlds_leave(server_realm):
     return '{"worldtime":%ld}' % world_time()
 
 
+@app.route('/mochi/<path:file>', methods=['GET'])
+def mochi_download(file):
+    return send_from_directory('%s/mochi' % STORAGE_DIR, file)
+
+
 def load_variants(file):
     vs = variants_pb2.FeatureResponse()
     try:
-        Parse(open(file).read(), vs)
+        with open(file) as f:
+            Parse(f.read(), vs)
     except Exception as exc:
         logger.warning("load_variants: %s" % repr(exc))
     variants = {}
     for v in vs.variants:
         variants[v.name] = v
+    if 'game_mochi' in variants and os.path.isfile('%s/mochi/watopian/watopian.manifest.json' % STORAGE_DIR):
+        variants['game_mochi'].values.fields['server_address'].string_value = 'https://cdn.zwift.com/mochi'
     return variants
 
 def create_variants_response(request, variants):
@@ -4223,9 +4545,18 @@ def api_player_profile_user_game_storage_attributes():
         return '', 202
     ret = user_storage_pb2.UserStorage()
     for n in request.args.getlist('n'):
-        for a in user_storage.attributes:
-            if int(n) in a.DESCRIPTOR.fields_by_number and a.HasField(a.DESCRIPTOR.fields_by_number[int(n)].name):
-                ret.attributes.add().CopyFrom(a)
+        if n == '24' and os.path.isfile('%s/unlock_bike_upgrades.txt' % STORAGE_DIR):
+            for signature in GD['bikeframes'] | GD['bikeframesextra']:
+                a = ret.attributes.add()
+                a.bike_progress.signature = str(signature)
+                a.bike_progress.level = 5
+                a.bike_progress.percentage = 1.0
+                a.bike_progress.last_upgrade = int(time.time() * 1000)
+                a.bike_progress.time = int(time.time() * 1000)
+        else:
+            for a in user_storage.attributes:
+                if int(n) in a.DESCRIPTOR.fields_by_number and a.HasField(a.DESCRIPTOR.fields_by_number[int(n)].name):
+                    ret.attributes.add().CopyFrom(a)
     return ret.SerializeToString(), 200
 
 
@@ -4244,7 +4575,8 @@ def get_streaks(player_id):
             for field in ['cur_streak', 'cur_streak_distance', 'cur_streak_elevation', 'cur_streak_calories',
               'max_streak', 'max_streak_distance', 'max_streak_elevation', 'max_streak_calories']:
                 setattr(streaks, field, int(getattr(profile, field)))
-            streaks.week_end = int(get_week_range(datetime.datetime.fromtimestamp(profile.last_ride))[1].timestamp() * 1000)
+            streaks.week_end = int(get_week_range(datetime.datetime.fromtimestamp(profile.cur_streak_ride))[1].timestamp() * 1000)
+            streaks.cur_streak_ride = profile.cur_streak_ride * 1000
             with open(streaks_file, 'wb') as f:
                 f.write(streaks.SerializeToString())
     return streaks
@@ -4259,6 +4591,7 @@ def update_streaks(player_id, activity):
         streaks.cur_streak_calories = 0
     elif start_date > streaks.week_end:
         streaks.cur_streak += 1
+        streaks.cur_streak_ride = int(datetime.datetime.strptime(activity.start_date, '%Y-%m-%dT%H:%M:%S%z').timestamp() * 1000)
     streaks.cur_streak_distance += int(activity.distanceInMeters)
     streaks.cur_streak_elevation += int(activity.total_elevation)
     streaks.cur_streak_calories += int(activity.calories)
@@ -4281,7 +4614,7 @@ def ewma(player_id, date, days):
     for i in range(days - 1, -1, -1):
         day = date - datetime.timedelta(days=i)
         stmt = sqlalchemy.text("SELECT SUM(tss) FROM activity WHERE player_id = :p AND strftime('%F', start_date) = strftime('%F', :d)")
-        row = db.session.execute(stmt, {"p": player_id, "d": day}).first()
+        row = db.session.execute(stmt, {"p": player_id, "d": day.isoformat()}).first()
         tss = row[0] if row[0] else 0
         yesterday = today
         today = yesterday * math.e ** (-1 / days) + tss * (1 - math.e ** (-1 / days))
@@ -4313,7 +4646,7 @@ def api_fitness_metrics_and_goals():
             start, end = get_week_range(date - datetime.timedelta(days=i * 7))
             stmt = sqlalchemy.text("""SELECT SUM(distanceInMeters), SUM(total_elevation), SUM(movingTimeInMs), SUM(work), SUM(calories), SUM(tss)
                 FROM activity WHERE player_id = :p AND strftime('%s', start_date) >= strftime('%s', :s) AND strftime('%s', start_date) <= strftime('%s', :e)""")
-            row = db.session.execute(stmt, {"p": current_user.player_id, "s": start, "e": end}).first()
+            row = db.session.execute(stmt, {"p": current_user.player_id, "s": start.isoformat(), "e": end.isoformat()}).first()
             week = {"startOfWeek": start.strftime('%Y-%m-%d'), "totalDistanceKilometers": row[0] / 1000 if row[0] else 0,
                 "totalElevationMeters": int(row[1]) if row[1] else 0, "totalDurationMinutes": int(row[2] / 60000) if row[2] else 0,
                 "totalKilojoules": int(row[3]) if row[3] else 0, "totalCalories": int(row[4]) if row[4] else 0,
@@ -4326,7 +4659,7 @@ def api_fitness_metrics_and_goals():
                 day = start + datetime.timedelta(days=i)
                 stmt = sqlalchemy.text("""SELECT SUM(distanceInMeters), SUM(total_elevation), SUM(movingTimeInMs), SUM(work), SUM(calories), SUM(tss)
                     FROM activity WHERE player_id = :p AND strftime('%F', start_date) = strftime('%F', :d)""")
-                row = db.session.execute(stmt, {"p": current_user.player_id, "d": day}).first()
+                row = db.session.execute(stmt, {"p": current_user.player_id, "d": day.isoformat()}).first()
                 if row[0]:
                     d = {"day": day.strftime('%a').lower(), "distanceKilometers": row[0] / 1000, "elevationMeters": int(row[1]) if row[1] else 0,
                         "durationMinutes": int(row[2] / 60000) if row[2] else 0, "kilojoules": int(row[3]) if row[3] else 0,
@@ -4334,7 +4667,7 @@ def api_fitness_metrics_and_goals():
                         "powerZonePercentages": {"1": 1, "2": 0, "3": 0, "4": 0, "5": 0, "6": 0, "7": 0}, "givenXp": 0}
                     zones = [0] * 7
                     stmt = sqlalchemy.text("SELECT power_zones FROM activity WHERE player_id = :p AND strftime('%F', start_date) = strftime('%F', :d)")
-                    for row in db.session.execute(stmt, {"p": current_user.player_id, "d": day}):
+                    for row in db.session.execute(stmt, {"p": current_user.player_id, "d": day.isoformat()}):
                         if row.power_zones:
                             zones = [a + b for a, b in zip(zones, json.loads(row.power_zones))]
                     total = sum(zones)
@@ -4359,7 +4692,7 @@ def api_fitness_metrics_and_goals():
             week.start = start.strftime('%Y-%m-%d')
             stmt = sqlalchemy.text("""SELECT SUM(distanceInMeters), SUM(total_elevation), SUM(movingTimeInMs), SUM(work), SUM(calories), SUM(tss)
                 FROM activity WHERE player_id = :p AND strftime('%s', start_date) >= strftime('%s', :s) AND strftime('%s', start_date) <= strftime('%s', :e)""")
-            row = db.session.execute(stmt, {"p": current_user.player_id, "s": start, "e": end}).first()
+            row = db.session.execute(stmt, {"p": current_user.player_id, "s": start.isoformat(), "e": end.isoformat()}).first()
             end_date = end if end < datetime.datetime.now(datetime.timezone.utc) else datetime.datetime.now(datetime.timezone.utc)
             week.fitness_score = ewma(current_user.player_id, end_date, 42)
             week.status = training_status(week.fitness_score, ewma(current_user.player_id, end_date, 7))
@@ -4373,7 +4706,7 @@ def api_fitness_metrics_and_goals():
                 day = start + datetime.timedelta(days=i)
                 stmt = sqlalchemy.text("""SELECT SUM(distanceInMeters), SUM(total_elevation), SUM(movingTimeInMs), SUM(work), SUM(calories), SUM(tss)
                     FROM activity WHERE player_id = :p AND strftime('%F', start_date) = strftime('%F', :d)""")
-                row = db.session.execute(stmt, {"p": current_user.player_id, "d": day}).first()
+                row = db.session.execute(stmt, {"p": current_user.player_id, "d": day.isoformat()}).first()
                 if row[0]:
                     d = week.days.add()
                     d.day = day.strftime('%a').lower()
@@ -4385,7 +4718,7 @@ def api_fitness_metrics_and_goals():
                     d.tss = row[5] if row[5] else 0
                     zones = [0] * 7
                     stmt = sqlalchemy.text("SELECT power_zones FROM activity WHERE player_id = :p AND strftime('%F', start_date) = strftime('%F', :d)")
-                    for row in db.session.execute(stmt, {"p": current_user.player_id, "d": day}):
+                    for row in db.session.execute(stmt, {"p": current_user.player_id, "d": day.isoformat()}):
                         if row.power_zones:
                             zones = [a + b for a, b in zip(zones, json.loads(row.power_zones))]
                     total = sum(zones)
@@ -4423,7 +4756,7 @@ def api_fitness_fitness_goals_history():
 @login_required
 def api_d_lock_service_device_authenticate():
     tokens = get_zwift_online_tokens(current_user.player_id)
-    if tokens['access_token']:
+    if tokens['access_token'] and os.path.isfile("%s/%s/zwift_click.txt" % (STORAGE_DIR, current_user.player_id)):
         headers = dict(request.headers)
         headers['Authorization'] = "Bearer %s" % tokens['access_token']
         with requests.session() as session:
@@ -4588,7 +4921,7 @@ def send_server_back_online_message():
     time.sleep(30)
     message = "Server version %s is back online. Ride on!" % ZWIFT_VER_CUR
     send_message(message)
-    discord.send_message(message)
+    chat_bridges.send_message(message)
 
 def remove_inactive():
     while True:
@@ -4612,6 +4945,7 @@ with app.app_context():
     if check_columns(Playback, 'playback'):
         update_playback()
     check_columns(RouteResult, 'route_result')
+    check_columns(GoalMetrics, 'goal_metrics')
     migrate_database()
     db.session.close()
 
@@ -4746,14 +5080,24 @@ def start_zwift():
     return redirect("/ride", 302)
 
 
-def run_standalone(passed_online, passed_global_relay, passed_global_pace_partners, passed_global_bots, passed_global_ghosts, passed_regroup_ghosts, passed_discord):
+class CleanWSGIServer(WSGIServer):
+    def wrap_socket_and_handle(self, client_socket, address):
+        try:
+            super().wrap_socket_and_handle(client_socket, address)
+        except ssl.SSLError:
+            pass  # Suppress log spam caused by Launcher 1.1.17
+        except ConnectionResetError:
+            logger.warning('WSGIServer: connection reset by client (missing certificate in cacert.pem?)')
+
+
+def run_standalone(passed_online, passed_global_relay, passed_global_pace_partners, passed_global_bots, passed_global_ghosts, passed_regroup_ghosts, passed_chat_bridges):
     global online
     global global_relay
     global global_pace_partners
     global global_bots
     global global_ghosts
     global regroup_ghosts
-    global discord
+    global chat_bridges
     global login_manager
     online = passed_online
     global_relay = passed_global_relay
@@ -4761,7 +5105,7 @@ def run_standalone(passed_online, passed_global_relay, passed_global_pace_partne
     global_bots = passed_global_bots
     global_ghosts = passed_global_ghosts
     regroup_ghosts = passed_regroup_ghosts
-    discord = passed_discord
+    chat_bridges = passed_chat_bridges
     login_manager = LoginManager()
     login_manager.login_view = 'login'
     login_manager.session_protection = None
@@ -4800,10 +5144,12 @@ def run_standalone(passed_online, passed_global_relay, passed_global_pace_partne
     use_cert = os.environ.get('ZOFFLINE_API_USE_CERT', 'true').lower() == 'true'
     if host != SERVER_HOST or port != 443 or not use_cert:
         logger.info("Listening on %s:%d using certificate: %s", host, port, use_cert)
-    cert_kwargs = {'certfile': '%s/cert-zwift-com.pem' % SSL_DIR, 'keyfile': '%s/key-zwift-com.pem' % SSL_DIR}
-    if not use_cert:
-        cert_kwargs = {}
-    server = WSGIServer((host, port), app, log=logger, **cert_kwargs)
+    wsgi_args = {}
+    if use_cert:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(certfile='%s/cert-zwift-com.pem' % SSL_DIR, keyfile='%s/key-zwift-com.pem' % SSL_DIR)
+        wsgi_args['ssl_context'] = context
+    server = CleanWSGIServer((host, port), app, log=logger, **wsgi_args)
     server.serve_forever()
 
 #    app.run(ssl_context=('%s/cert-zwift-com.pem' % SSL_DIR, '%s/key-zwift-com.pem' % SSL_DIR), port=443, threaded=True, host=SERVER_HOST) # debug=True, use_reload=False)
