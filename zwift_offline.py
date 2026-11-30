@@ -2598,7 +2598,9 @@ def strava_upload(player_id, activity):
         return
     try:
         # See if there's internet to upload to Strava
-        strava.upload_activity(BytesIO(activity.fit), data_type='fit', name=activity.name)
+        # f5 holds the description the client composed (route line + notable moments)
+        strava.upload_activity(BytesIO(activity.fit), data_type='fit', name=activity.name,
+                               description=activity.f5 or None)
         # XXX: assume the upload succeeds on strava's end. not checking on it.
     except Exception as exc:
         logger.warning("Strava upload failed. No internet? %s" % repr(exc))
